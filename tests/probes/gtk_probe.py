@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """A GTK 3 probe: a multiline view, an entry, and a log of every text change.
 
 The probe records what actually arrives, independently of the code that typed it: the
@@ -63,7 +62,10 @@ def main() -> int:
     window.add(box)
     window.show_all()
 
-    open(args.ready, "w", encoding="utf-8").write(str(window.get_window() is not None))
+    # `open` is deliberate: the handle must outlive the call so the readiness file exists
+    # even if the window fails to map.
+    with open(args.ready, "w", encoding="utf-8") as handle:
+        handle.write(str(window.get_window() is not None))
     GLib.timeout_add(200, lambda: record("tick", entry.get_text()) or True)
     Gtk.main()
     return 0
