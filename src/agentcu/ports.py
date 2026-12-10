@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from .model import Element, Geometry, Monitor, Window
+from .model import Desktop, Element, Geometry, Monitor, Window
 
 
 @runtime_checkable
@@ -26,9 +26,15 @@ class Windows(Protocol):
 
 @runtime_checkable
 class Monitors(Protocol):
-    """Layout coordinates and scale factors."""
+    """Layout coordinates and scale factors.
+
+    `desktop()` is the single authority for scale and monitor geometry; callers must not
+    re-derive either from a window.
+    """
 
     def monitors(self) -> Sequence[Monitor]: ...
+
+    def desktop(self) -> Desktop: ...
 
 
 @runtime_checkable

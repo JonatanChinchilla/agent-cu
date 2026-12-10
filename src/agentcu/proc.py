@@ -40,8 +40,13 @@ def run(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
+        # The killed process leaves no usable stdout/stderr on `exc` beyond whatever was
+        # flushed before the kill, so the message states the seconds, the command, and any
+        # partial output that did arrive.
+        seen = (exc.stdout or b"") + (exc.stderr or b"")
+        tail = f"; partial output: {seen.decode(errors='replace').strip()[:200]!r}" if seen else ""
         raise CommandError(
-            f"{' '.join(argv)} timed out after {timeout:.0f}s", capability=capability
+            f"{' '.join(argv)} timed out after {timeout:.1f}s{tail}", capability=capability
         ) from exc
     if proc.returncode != 0:
         detail = proc.stderr.decode(errors="replace").strip() or "no stderr"

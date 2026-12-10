@@ -1,0 +1,83 @@
+"""Capturing awkward windows: partly off-screen, off-screen entirely, degenerate (#2).
+
+`grim -g` fails with "supplied geometry did not intersect with any outputs" when the
+rectangle it is handed touches no output, and exits 0 without a file when the region is
+empty. Neither may reach a caller as an empty image reported as success.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from pathlib import Path
+
+import pytest
+
+from agentcu.errors import UsageError
+from agentcu.model import Geometry
+from tests.conftest import load_windows
+
+OUT = Path("/tmp/agent-cu-tests/edge.png")
+
+
+def _window(class_: str = "herdr-app", **changes):
+    original = next(w for w in load_windows() if w.class_ == class_)
+    return dataclasses.replace(original, **changes)
+
+
+def test_a_partly_offscreen_window_is_clamped_to_its_monitor(desktop):
+    """DP-1 spans 0,0..2400,1350 logically; a window at x=-20 loses the 20 px on the left."""
+    desktop["hypr"].replace([_window(geometry=Geometry(-20, -10, 1296, 958))])
+    shot = desktop["session"].shot(window="class:herdr-app", out=OUT)
+    assert desktop["screen"].calls[-1][0] == "0,0 1276x948"
+    assert shot.geometry.as_grim() == "0,0 1276x948"
+
+
+def test_a_window_entirely_outside_every_output_is_a_clear_error(desktop):
+    desktop["hypr"].replace([_window(geometry=Geometry(4000, 3000, 400, 300))])
+    with pytest.raises(UsageError) as caught:
+        desktop["session"].shot(window="class:herdr-app", out=OUT)
+    message = str(caught.value)
+    assert "0x556e2d6a4100" in message and "4000,3000 400x300" in message
+    assert desktop["screen"].calls == [], "grim must not be asked to render nothing"
+
+
+def test_a_zero_width_window_is_a_clear_error_and_never_reaches_grim(desktop):
+    desktop["hypr"].replace([_window(geometry=Geometry(312, 287, 0, 958))])
+    with pytest.raises(UsageError) as caught:
+        desktop["session"].shot(window="class:herdr-app", out=OUT)
+    assert "no area to capture" in str(caught.value)
+    assert desktop["screen"].calls == []
+
+
+def test_a_minimised_window_is_a_clear_error_for_read(desktop):
+    desktop["hypr"].replace([_window(geometry=Geometry(0, 0, 0, 0))])
+    with pytest.raises(UsageError) as caught:
+        desktop["session"].read(window="class:herdr-app")
+    assert "herdr-app" in str(caught.value) and "0,0 0x0" in str(caught.value)
+    assert desktop["screen"].calls == []
+
+
+def test_read_of_a_healthy_window_still_works(desktop):
+    result = desktop["session"].read(window="class:herdr-app")
+    assert result["window"] == "0x556e2d6a4100"
+    assert result["text"]
+
+
+def test_a_stale_png_is_not_reported_as_the_new_shot(desktop, tmp_path, monkeypatch):
+    """grim exiting 0 without writing must not resurface the previous file."""
+    from agentcu import shot as shot_mod
+
+    screen = shot_mod.Grim()
+    monkeypatch.setattr(shot_mod, "run", lambda *a, **k: b"")
+    out = tmp_path / "out.png"
+    out.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 25)
+    with pytest.raises(Exception) as caught:
+        screen.capture(Geometry(0, 0, 10, 10), out)
+    assert "no image" in str(caught.value)
+    assert not out.exists(), "the stale file must be removed before grim runs"
+
+
+def test_whole_desktop_capture_is_never_clamped(desktop):
+    shot = desktop["session"].shot(out=OUT)
+    assert shot.geometry.as_grim() == "0,0 2400x1350"
+    assert desktop["screen"].calls[-1][0] == "0,0 2400x1350"

@@ -45,9 +45,15 @@ class AmbiguousQuery(CuError):
 
 
 class PointerError(CuError):
-    """The cursor did not converge on the target within the attempt budget."""
+    """The cursor did not converge on the target within the attempt budget.
+
+    Carries both points as fields so a caller can log, retry or widen the tolerance
+    without re-parsing the message.
+    """
 
     def __init__(self, target: tuple[float, float], reached: tuple[float, float]) -> None:
+        self.target = target
+        self.reached = reached
         super().__init__(
             f"cursor stuck at {reached[0]:.0f},{reached[1]:.0f} while moving to "
             f"{target[0]:.0f},{target[1]:.0f}; input may be grabbed by the focused window",

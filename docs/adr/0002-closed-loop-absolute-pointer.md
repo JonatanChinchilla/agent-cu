@@ -25,3 +25,24 @@ delta per step so acceleration stays in its linear region.
   `PointerError` after the budget, instead of a silent no-op followed by a wrong click.
 - Cost: 2–10 `hyprctl` calls per click. Acceptable; `hyprctl` is a Unix socket call.
 - Absolute targeting via portal or `wlrctl` remains a future plug-in at the same seam.
+## Amendment (2026-12-10, issue #4)
+
+**Device lifetime.** The `uinput` device is opened at the start of a pointer call and
+closed in a `finally` at its end (`Session.close_pointer`, called from `click` and `move`).
+A partial move that raises `PointerError` still tears the device down, so repeated calls do
+not accumulate `agent-cu-pointer` devices in `hyprctl devices`. One call = one open, no
+matter how many closed-loop steps it takes. Verified live: six device names before and
+after `cu move`, zero `agent-cu` devices left after three calls.
+
+**Concurrent calls are serialised.** A process-wide reentrant lock (`Session._POINTER_LOCK`)
+wraps `click_at` and `move_to`, so a caller that backgrounds one `cu` process and starts
+another cannot have two closed loops nudging the cursor against each other — the second
+waits for the first. The lock is reentrant because `click_at` calls `move_to` on the same
+pointer. This is a choice, not an accident: the alternative (refusing the second call) would
+make `cu` unusable from a script that fires clicks in a loop, and undefined behaviour was
+never on the table.
+
+**Failure text.** `PointerError` carries `target` and `reached` as fields in addition to the
+message, so a caller can decide whether to retry, widen the tolerance, or report where the
+pointer is stuck. `cu click --json` prints the same `cu: cursor stuck at ... ` line on
+stderr with exit 1, never a traceback.

@@ -86,3 +86,154 @@ def test_cursorpos_parses_as_two_ints():
     hypr = Hyprland()
     x, y = hypr.cursor()
     assert isinstance(x, int) and isinstance(y, int)
+
+
+# --- real-desktop coverage for the closed QA issues (#1..#4) ----------------
+
+
+@requires_desktop
+def test_desktop_shot_is_one_logical_screen(session):
+    """`cu shot` with no arguments captures the logical desktop (ADR 0006).
+
+    Regression: before the fix this reported `0,0 3840x2160` at scale 1.6, so the PNG held
+    6144x3456 — 2.56 screens, mostly black.
+    """
+    shot = session.shot(out=Path("/tmp/agent-cu/it-desktop.png"))
+    assert shot.geometry.width * shot.scale == pytest.approx(shot.pixels[0], abs=2)
+    assert shot.geometry.height * shot.scale == pytest.approx(shot.pixels[1], abs=2)
+    monitors = session.hypr.monitors()
+    expected_w = sum(round(m.geometry.width) for m in monitors)
+    assert shot.geometry.width == expected_w
+
+
+@requires_desktop
+def test_doctor_reports_scale_for_every_monitor(session):
+    from agentcu.doctor import capabilities, probe
+
+    rows = capabilities(probe(session, pointer_probe=False))
+    assert rows["scale"] == "ok"
+    assert rows["shot"] == "ok"
+
+
+@requires_desktop
+def test_a_window_on_the_right_edge_can_be_captured(session):
+    """A window hanging off the right/bottom edge is clamped into renderable space (#2)."""
+    window = _movable_probe(session)
+    session.hypr.move_window(window, 2000, 1000)  # overhangs on this 2400x1350 desktop
+    shot = session.shot(window=window.address, out=Path("/tmp/agent-cu/it-edge.png"))
+    assert shot.geometry.x >= 0 and shot.geometry.y >= 0
+    right = max((m.geometry.x + m.geometry.width) for m in session.hypr.monitors())
+    bottom = max((m.geometry.y + m.geometry.height) for m in session.hypr.monitors())
+    assert shot.geometry.x + shot.geometry.width <= right
+    assert shot.geometry.y + shot.geometry.height <= bottom
+    assert shot.path.stat().st_size > 0
+
+
+@requires_desktop
+def test_read_survives_a_window_pushed_off_every_output(session):
+    """Pushed entirely off, `cu read` fails with the window in the message, never a crash."""
+    from agentcu.errors import UsageError
+
+    window = _movable_probe(session)
+    session.hypr.move_window(window, 9000, 9000)
+    with pytest.raises(UsageError) as caught:
+        session.read(window=window.address)
+    assert window.address in str(caught.value) or "outside every output" in str(caught.value)
+    session.hypr.move_window(window, 400, 300)
+
+
+@requires_desktop
+def test_move_to_an_impossible_point_reports_where_it_stopped():
+    """Beyond the logical desktop the loop must fail with both points, not hang (#4)."""
+    from agentcu.errors import PointerError
+
+    right = max((m.geometry.x + m.geometry.width) for m in Hyprland().monitors())
+    with pytest.raises(PointerError) as caught:
+        Session.local(scratch=Path("/tmp/agent-cu")).move(right + 500, 100)
+    assert caught.value.reached[0] <= right + 2
+    assert caught.value.target[0] == right + 500
+
+
+@requires_desktop
+def test_pointer_devices_do_not_accumulate(session):
+    """Three moves leave no extra pointer device behind (ADR 0002 amendment)."""
+    for step in range(3):
+        session.move(300 + step * 20, 300)
+    names = [d["name"] for d in Hyprland().devices()]
+    assert not [n for n in names if "agent-cu" in n], names
+
+
+@requires_desktop
+def test_text_round_trips_through_a_real_gtk_widget(session):
+    """Multiline and shell-hostile text arrives byte-identical, read back by the widget (#3).
+
+    Reads the log the probe writes from its own `changed` signal handler, so the check
+    never goes through the code path that typed the text.
+    """
+    import subprocess
+    import time
+
+    probe = Path(__file__).parent / "probes" / "gtk_probe.py"
+    log = Path("/tmp/agent-cu/it-probe.log")
+    ready = Path("/tmp/agent-cu/it-probe.ready")
+    for stale in (log, ready):
+        stale.unlink(missing_ok=True)
+    process = subprocess.Popen(
+        ["python3", str(probe), "--log", str(log), "--ready", str(ready)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        for _ in range(60):
+            if ready.exists():
+                break
+            time.sleep(0.2)
+        assert ready.exists(), "the GTK probe never started"
+        window = session.find("class:gtk_probe.py")
+        session.focus(window.address)
+        session.click(window.address, at=(400, 400))  # the TextView, not the entry
+        session.type_text("a\n\nb")
+        time.sleep(1.0)
+        events = [
+            line.split("\t", 1)[1]
+            for line in log.read_text(encoding="utf-8").splitlines()
+            if line.startswith("view\t")
+        ]
+        assert events, "the probe never recorded a text change"
+        assert events[-1] == repr("a\n\nb"), events[-1]
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+
+
+def _movable_probe(session):
+    """A real window the test may move, or skip when none is around."""
+    for window in session.windows():
+        if window.class_ in {"gtk_probe.py", "chromium", "org.omarchy.cliamp"}:
+            return window
+    pytest.skip("no disposable window to move")
+
+
+@requires_desktop
+@pytest.mark.skipif(
+    len(Hyprland().monitors()) < 2,
+    reason="needs a second monitor attached to prove the per-monitor scale (issue #1)",
+)
+def test_shot_uses_the_scale_of_the_window_s_monitor(session):
+    """With two outputs, a window on monitor B is captured with B's scale, not A's.
+
+    Skipped on this workstation (one monitor); the unit twin that drives a two-monitor
+    `Desktop` is `tests/test_monitors.py::test_shot_on_the_second_monitor_uses_that_monitors_scale`.
+    """
+    monitors = list(session.hypr.monitors())
+    distinct = {m.scale for m in monitors}
+    if len(distinct) < 2:
+        pytest.skip("both monitors report the same scale; nothing to distinguish")
+    for monitor in monitors:
+        owned = [w for w in session.windows() if w.monitor == monitor.id]
+        if not owned:
+            continue
+        shot = session.shot(window=owned[0].address, out=Path("/tmp/agent-cu/it-mm.png"))
+        assert shot.scale == monitor.scale
+        assert shot.pixels[0] == pytest.approx(shot.geometry.width * monitor.scale, abs=2)

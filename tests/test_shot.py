@@ -45,7 +45,7 @@ def test_scale_can_be_overridden(desktop):
 
 def test_desktop_shot_covers_every_monitor(desktop):
     shot = desktop["session"].shot(out=Path("/tmp/agent-cu-tests/d.png"))
-    assert shot.geometry.as_grim() == "0,0 3840x2160"
+    assert shot.geometry.as_grim() == "0,0 2400x1350"
     assert shot.window is None
 
 

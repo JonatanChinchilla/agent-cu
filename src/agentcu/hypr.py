@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from .errors import MissingCapability
-from .model import Monitor, Window
+from .model import Desktop, Monitor, Window
 from .proc import CommandError, have, run_json, run_text
 
 
@@ -39,36 +39,48 @@ class Hyprland:
         script = f'hl.dispatch(hl.dsp.focus({{window = "address:{window.address}"}}))'
         run_text([self.binary, "repl"], input_bytes=script.encode(), capability="focus")
 
+    def move_window(self, window: Window, x: int, y: int) -> None:
+        """Move a window's top-left to a layout coordinate, through the same Lua REPL.
+
+        Used by tests and by agents that need a window out of the way; `hl.dsp.window.move`
+        is a table in the Lua API, so the call is `hl.dispatch(hl.dsp.window.move({...}))`.
+        """
+        script = (
+            "hl.dispatch(hl.dsp.window.move({window = "
+            f'"address:{window.address}", x = {int(x)}, y = {int(y)}}}))'
+        )
+        run_text([self.binary, "repl"], input_bytes=script.encode(), capability="windows")
+
+    def devices(self) -> list[dict]:
+        """The input devices the compositor knows, for leak checks."""
+        data = run_json([self.binary, "devices", "-j"], capability="pointer") or {}
+        if not isinstance(data, dict):
+            return []
+        out: list[dict] = []
+        for group in ("mice", "keyboards", "tablets", "touch"):
+            entries = data.get(group) or []
+            if isinstance(entries, list):
+                out.extend(e for e in entries if isinstance(e, dict))
+        return out
+
     # -- Monitors --------------------------------------------------------
 
     def monitors(self) -> Sequence[Monitor]:
         data = run_json([self.binary, "monitors", "-j"], capability="shot") or []
         return [Monitor.from_hypr(entry) for entry in data]
 
+    def desktop(self) -> Desktop:
+        """The monitor layout as one value: scale and region come from here."""
+        return Desktop(tuple(self.monitors()))
+
     def scale_for(self, window: Window | None = None) -> float:
         """The scale of the monitor showing `window`, else the focused monitor."""
-        monitors = list(self.monitors())
-        if not monitors:
-            return 1.0
-        if window is not None:
-            for monitor in monitors:
-                if monitor.id == window.monitor:
-                    return monitor.scale
-        for monitor in monitors:
-            if monitor.focused:
-                return monitor.scale
-        return monitors[0].scale
+        return self.desktop().scale_for(window)
 
     def desktop_geometry(self) -> tuple[int, int, int, int]:
         """The bounding box of every monitor, in logical coordinates."""
-        monitors = list(self.monitors())
-        if not monitors:
-            raise MissingCapability("Hyprland reports no monitors", capability="shot")
-        left = min(m.geometry.x for m in monitors)
-        top = min(m.geometry.y for m in monitors)
-        right = max(m.geometry.x + m.geometry.width for m in monitors)
-        bottom = max(m.geometry.y + m.geometry.height for m in monitors)
-        return (left, top, right - left, bottom - top)
+        box = self.desktop().bounding_box()
+        return (box.x, box.y, box.width, box.height)
 
     # -- Cursor ----------------------------------------------------------
 

@@ -49,6 +49,18 @@ class Geometry:
         """Map a point inside this rectangle to absolute desktop coordinates."""
         return (round(self.x + x), round(self.y + y))
 
+    def clamp(self, outer: "Geometry") -> "Geometry":
+        """This rectangle intersected with `outer`; a zero size when they do not meet.
+
+        Used to keep a capture inside the monitor that shows the window, so `grim` never
+        receives a rectangle that extends past every output.
+        """
+        left = max(self.x, outer.x)
+        top = max(self.y, outer.y)
+        right = min(self.x + self.width, outer.x + outer.width)
+        bottom = min(self.y + self.height, outer.y + outer.height)
+        return Geometry(left, top, max(0, right - left), max(0, bottom - top))
+
     def as_grim(self) -> str:
         return f"{self.x},{self.y} {self.width}x{self.height}"
 
@@ -66,16 +78,25 @@ class Monitor:
 
     @classmethod
     def from_hypr(cls, data: dict[str, Any]) -> "Monitor":
+        # `hyprctl monitors -j` reports `width`/`height` in DEVICE pixels; every other
+        # coordinate the driver touches (window `at`/`size`, `cursorpos`, workspace layout)
+        # is in LOGICAL layout pixels. The logical size is the physical size divided by the
+        # scale, which is what `grim -g` and the pointer loop both expect. Verified live on
+        # this machine: DP-1 is 3840x2160 physical at scale 1.6, and the pointer clamps at
+        # 2399x1350 — the logical desktop really is 2400x1350. See ADR 0006.
+        scale = float(data.get("scale", 1.0) or 1.0)
+        physical_width = int(data.get("width", 0))
+        physical_height = int(data.get("height", 0))
         return cls(
             name=str(data.get("name", "")),
             id=int(data.get("id", 0)),
             geometry=Geometry(
                 int(data.get("x", 0)),
                 int(data.get("y", 0)),
-                int(data.get("width", 0)),
-                int(data.get("height", 0)),
+                round(physical_width / scale) if scale else physical_width,
+                round(physical_height / scale) if scale else physical_height,
             ),
-            scale=float(data.get("scale", 1.0) or 1.0),
+            scale=scale,
             focused=bool(data.get("focused", False)),
         )
 
@@ -126,6 +147,21 @@ class Window:
     def label(self) -> str:
         return f"{self.class_} — {self.title}"
 
+    def degenerate_reason(self) -> str | None:
+        """Why this window cannot be captured, or None when it can be.
+
+        A minimised window (or one that has not been laid out yet) is reported by
+        Hyprland with a zero or near-zero size. `grim` cannot render it, so every caller
+        that captures a window checks this first and gets a message naming the window and
+        its geometry instead of an empty image reported as success.
+        """
+        if self.geometry.width <= 0 or self.geometry.height <= 0:
+            return (
+                f"{self.class_} (address:{self.address}) has no area to capture "
+                f"({self.geometry.as_grim()}) — it is probably minimised or not laid out"
+            )
+        return None
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "address": self.address,
@@ -164,6 +200,66 @@ class Shot:
     def to_desktop(self, px: float, py: float) -> tuple[int, int]:
         """Map a pixel coordinate of this shot back to layout coordinates."""
         return (round(self.geometry.x + px / self.scale), round(self.geometry.y + py / self.scale))
+
+    def to_pixels(self, x: float, y: float) -> tuple[int, int]:
+        """The inverse of `to_desktop`: where a layout point lands in the PNG."""
+        return (
+            round((x - self.geometry.x) * self.scale),
+            round((y - self.geometry.y) * self.scale),
+        )
+
+
+@dataclass(frozen=True)
+class Desktop:
+    """The monitor layout: the authority on logical coordinates and on scale.
+
+    A capture's scale is the scale of the monitor that shows its window, so this is what
+    `shot` and `read` consult instead of guessing. See ADR 0005.
+    """
+
+    monitors: tuple[Monitor, ...] = ()
+
+    @classmethod
+    def from_hypr(cls, data: Any) -> "Desktop":
+        return cls(tuple(Monitor.from_hypr(entry) for entry in (data or [])))
+
+    def focused(self) -> Monitor | None:
+        for monitor in self.monitors:
+            if monitor.focused:
+                return monitor
+        return self.monitors[0] if self.monitors else None
+
+    def owner(self, window: Window | None) -> Monitor | None:
+        """The monitor showing `window`, else the focused one."""
+        if window is not None:
+            for monitor in self.monitors:
+                if monitor.id == window.monitor:
+                    return monitor
+        return self.focused()
+
+    def scale_for(self, window: Window | None = None) -> float:
+        monitor = self.owner(window)
+        return monitor.scale if monitor is not None else 1.0
+
+    def region_for(self, window: Window | None) -> Geometry | None:
+        """The rectangle of the monitor showing `window`, or None when unknown."""
+        monitor = self.owner(window)
+        return monitor.geometry if monitor is not None else None
+
+    def bounding_box(self) -> Geometry:
+        """The bounding box of every monitor, in logical coordinates."""
+        from .errors import MissingCapability
+
+        if not self.monitors:
+            raise MissingCapability("Hyprland reports no monitors", capability="shot")
+        left = min(m.geometry.x for m in self.monitors)
+        top = min(m.geometry.y for m in self.monitors)
+        right = max(m.geometry.x + m.geometry.width for m in self.monitors)
+        bottom = max(m.geometry.y + m.geometry.height for m in self.monitors)
+        return Geometry(left, top, right - left, bottom - top)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"monitors": [m.to_dict() for m in self.monitors]}
 
 
 @dataclass(frozen=True)

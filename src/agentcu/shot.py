@@ -42,9 +42,15 @@ class Grim:
         if scale is not None and scale > 0:
             argv += ["-s", f"{scale:g}"]
         argv.append(str(out))
+        # Leave nothing stale behind: grim sometimes exits 0 without writing when the
+        # region does not intersect an output, and a previous PNG would be read as the
+        # result. The caller gets the real pixel size from the file we just wrote.
+        out.unlink(missing_ok=True)
         run(argv, capability="shot", timeout=30.0)
         if not out.exists() or out.stat().st_size == 0:
             raise MissingCapability(
-                "grim produced no file (is the region off-screen?)", capability="shot"
+                f"grim produced no image for {geometry.as_grim()}; "
+                "the region may be entirely off-screen",
+                capability="shot",
             )
         return png_size(out)

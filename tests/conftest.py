@@ -20,12 +20,27 @@ def load_windows() -> list[Window]:
     return [Window.from_hypr(entry) for entry in json.loads(hyprland.CLIENTS_JSON)]
 
 
+#: The one monitor this workstation has: DP-1, 3840x2160 PHYSICAL at scale 1.6, so its
+#: logical window is 2400x1350 (the pointer really does clamp at 2399x1350 — ADR 0006).
+#: Captured `hyprctl monitors -j` gives physical width/height + scale; `Monitor.from_hypr`
+#: divides. A dual-monitor layout is built per test (see `DP2`).
+DP1 = Monitor(name="DP-1", id=1, geometry=Geometry(0, 0, 2400, 1350), scale=1.6, focused=True)
+#: A second output to the left at scale 1.0, where physical == logical.
+DP2 = Monitor(name="DP-2", id=0, geometry=Geometry(-1920, 0, 1920, 1080), scale=1.0)
+
+
 class FakeHypr:
     """A `Windows` + `Monitors` + cursor-position adapter with the real precedence rules."""
 
-    def __init__(self, windows: list[Window] | None = None, cursor: tuple[int, int] = (669, 409)):
+    def __init__(
+        self,
+        windows: list[Window] | None = None,
+        cursor: tuple[int, int] = (669, 409),
+        monitors: list[Monitor] | None = None,
+    ):
         self._windows = windows if windows is not None else load_windows()
         self._cursor = cursor
+        self._monitors = monitors if monitors is not None else [DP1]
         self._active_address = "0x556e2e8b65e0"
         self.focus_calls: list[str] = []
         self.repl_scripts: list[str] = []
@@ -47,15 +62,23 @@ class FakeHypr:
         self._active_address = window.address
 
     def monitors(self):
-        return [
-            Monitor(name="DP-1", id=1, geometry=Geometry(0, 0, 3840, 2160), scale=1.6, focused=True)
-        ]
+        return list(self._monitors)
+
+    def desktop(self):
+        from agentcu.model import Desktop
+
+        return Desktop(tuple(self.monitors()))
 
     def scale_for(self, window=None):
-        return 1.6
+        return self.desktop().scale_for(window)
 
     def desktop_geometry(self):
-        return (0, 0, 3840, 2160)
+        box = self.desktop().bounding_box()
+        return (box.x, box.y, box.width, box.height)
+
+    def replace(self, windows: list[Window]) -> None:
+        """Swap the window list, as a workspace switch or a minimise would."""
+        self._windows = windows
 
     def cursor(self):
         return self._cursor
@@ -68,7 +91,11 @@ class FakeHypr:
 
 
 class FakeCursor:
-    """A `Cursor` whose motion gain is non-linear, so a one-shot move cannot pass."""
+    """A `Cursor` whose motion gain is non-linear, so a one-shot move cannot pass.
+
+    `created`/`destroyed` count open/close so a test can prove the pointer devices do not
+    leak across calls (ADR 0002, issue #4).
+    """
 
     def __init__(self, hypr: FakeHypr, gain: float = 0.5) -> None:
         self.hypr = hypr
@@ -76,11 +103,24 @@ class FakeCursor:
         self.speed = 1.0
         self.moves: list[tuple[int, int]] = []
         self.clicks: list[str] = []
+        self.created = 0
+        self.destroyed = 0
         self._open = False
 
+    @property
+    def open_count(self) -> int:
+        return self.created - self.destroyed
+
     def open(self):
-        self._open = True
+        if not self._open:
+            self._open = True
+            self.created += 1
         return self
+
+    def close(self):
+        if self._open:
+            self._open = False
+            self.destroyed += 1
 
     def available(self):
         return True, "/dev/uinput writable (fake)"

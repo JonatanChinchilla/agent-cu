@@ -123,3 +123,84 @@ def test_click_releases_the_button_even_if_the_sleep_is_interrupted(monkeypatch)
 
     values = [value for kind, _code, value in (e for e in device.events if e[0] != "syn")]
     assert values == [1, 0], "button-down must be followed by button-up despite the interrupt"
+
+
+# --- the pointer device is opened and closed per call, and leaks nothing (issue #4) ---
+#
+# ADR 0002 accepts closed-loop control and accepted `PointerError` on budget exhaustion,
+# but nothing asserted the uinput device does not accumulate across calls, or that the
+# failure text says enough for a caller to decide whether to retry.
+
+
+def test_each_click_opens_and_closes_exactly_one_device(desktop):
+    cursor = desktop["cursor"]
+    for _ in range(5):
+        desktop["session"].click("class:herdr-app", at=(10, 10))
+    assert cursor.created == 5
+    assert cursor.destroyed == 5
+    assert cursor.open_count == 0, "the uinput device leaked across calls"
+
+
+def test_move_and_click_share_the_one_device_within_a_call(desktop):
+    cursor = desktop["cursor"]
+    desktop["session"].click("class:herdr-app", at=(50, 50))
+    # one click = one open, no matter how many closed-loop steps it took
+    assert cursor.created == 1
+    assert cursor.destroyed == 1
+    assert len(cursor.moves) >= 3
+
+
+def test_budget_exhaustion_names_both_the_target_and_where_it_got_stuck(desktop):
+    pointer = desktop["session"]._pointer_for()
+    pointer.max_attempts = 3
+    pointer.tolerance = 0.0
+
+    class OnePixelPerStep:
+        speed = 1.0
+
+        def __init__(self):
+            self.x, self.y = 0, 0
+
+        def position(self):
+            return (self.x, self.y)
+
+        def move_relative(self, dx, dy):
+            self.x += 1
+            self.y += 1
+
+        def click(self, button="left"):
+            pass
+
+    pointer.cursor = OnePixelPerStep()
+    with pytest.raises(PointerError) as caught:
+        pointer.move_to(900, 900)
+    message = str(caught.value)
+    assert "900,900" in message, "the target must be in the message"
+    assert "3,3" in message, "the achieved point must be in the message"
+    assert caught.value.capability == "pointer"
+
+
+def test_pointer_error_carries_the_two_points_as_fields():
+    error = PointerError((120.4, 88.6), (7.0, 9.0))
+    assert error.target == (120.4, 88.6)
+    assert error.reached == (7.0, 9.0)
+
+
+def test_a_failed_move_is_a_json_error_object_not_a_traceback(monkeypatch, capsys):
+    """`cu click --json` must fail in the same shape it succeeds in."""
+    import json as json_mod
+
+    from agentcu import cli
+    from agentcu.errors import PointerError as PE
+
+    class _Session:
+        def click(self, *args, **kwargs):
+            raise PE((500, 500), (10, 10))
+
+    monkeypatch.setattr(cli, "_session", lambda args: _Session())
+    code = cli.main(["click", "herdr-app", "--at", "10,10", "--json"])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "cursor stuck at 10,10 while moving to 500,500" in captured.err
+    assert "Traceback" not in captured.err

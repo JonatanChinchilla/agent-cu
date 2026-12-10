@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -15,6 +16,12 @@ from .query import Query
 
 class Session:
     """The driver. Holds adapters; never decides *what* to click, only executes."""
+
+    #: Pointer calls are serialised process-wide (ADR 0002, "Concurrent clicks"): one
+    #: uinput device and one closed loop at a time, so a second `cu click` cannot nudge
+    #: the cursor while the first is still converging. Reentrant, because `click` calls
+    #: `move_to` on the same pointer.
+    _POINTER_LOCK = threading.RLock()
 
     def __init__(
         self,
@@ -101,7 +108,9 @@ class Session:
         elif region is None:
             region = Geometry(*self.hypr.desktop_geometry())
 
-        if region.width <= 0 or region.height <= 0:
+        if target is None and (region.width <= 0 or region.height <= 0):
+            # A named window gets the more useful message from `_capture`, which can name
+            # the window and say whether it is minimised or simply off every output.
             raise UsageError(f"refusing to capture an empty region: {region.as_grim()}")
 
         return self._capture(target, region, out, scale)
@@ -113,8 +122,29 @@ class Session:
         out: Path | None,
         scale: float | None,
     ) -> Shot:
-        """Capture `region` (belonging to `target` when one was named) and describe it."""
-        effective_scale = float(scale) if scale is not None else self.hypr.scale_for(target)
+        """Capture `region` (belonging to `target` when one was named) and describe it.
+
+        A window is clamped to the monitor that shows it before `grim` sees it: a window
+        that is partly off-screen, or whose geometry Hyprland reports past the output,
+        otherwise makes grim fail with "supplied geometry did not intersect with any
+        outputs" and no PNG. A window with no area left is a clear error, not a crash and
+        not an empty image reported as success.
+        """
+        desktop = self.hypr.desktop()
+        monitor_region = desktop.region_for(target)
+        if target is not None:
+            reason = target.degenerate_reason()
+            if reason is not None:
+                raise UsageError(reason)
+            if monitor_region is not None:
+                clamped = region.clamp(monitor_region)
+                if clamped.width <= 0 or clamped.height <= 0:
+                    raise UsageError(
+                        f"{target.class_} (address:{target.address}) is at {region.as_grim()}, "
+                        f"outside every output — nothing to capture"
+                    )
+                region = clamped
+        effective_scale = float(scale) if scale is not None else desktop.scale_for(target)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         suffix = "desktop" if target is None else _slug(target.class_ or target.title)
         path = Path(out) if out else self.scratch / f"{stamp}-{suffix}.png"
@@ -135,8 +165,10 @@ class Session:
                 from .uinput import UInputCursor
 
                 self._cursor = UInputCursor(self.hypr)
-            self._cursor.open()
             self._pointer = Pointer(self._cursor)
+        # `_cursor.open()` is idempotent in both backends and must run per call: a call
+        # that just closed the device (see `close_pointer`) needs it opened again.
+        self._cursor.open()
         return self._pointer
 
     def click(
@@ -177,8 +209,12 @@ class Session:
         if focus_first:
             self.hypr.focus(window)
 
-        pointer = self._pointer_for()
-        landed = pointer.click_at(x, y, button)
+        with Session._POINTER_LOCK:
+            pointer = self._pointer_for()
+            try:
+                landed = pointer.click_at(x, y, button)
+            finally:
+                self.close_pointer()
         return {
             "window": window.address,
             "class": window.class_,
@@ -190,7 +226,22 @@ class Session:
         }
 
     def move(self, x: float, y: float) -> tuple[int, int]:
-        return self._pointer_for().move_to(x, y)
+        with Session._POINTER_LOCK:
+            try:
+                return self._pointer_for().move_to(x, y)
+            finally:
+                self.close_pointer()
+
+    def close_pointer(self) -> None:
+        """Tear the cursor device down; the next call opens a fresh one.
+
+        The uinput device is opened per pointer call and closed here even on failure, so
+        repeated calls do not accumulate devices in the compositor (issue #4, ADR 0002).
+        """
+        cursor = self._cursor
+        close = getattr(cursor, "close", None)
+        if cursor is not None and callable(close):
+            close()
 
     def cursor_position(self) -> tuple[int, int]:
         return self.hypr.cursor()
