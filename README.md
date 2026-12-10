@@ -34,8 +34,10 @@ cu shot -w herdr-app -o /tmp/w.png
 cu click herdr-app --at 640,540   # a point inside the window, closed-loop to 2 px
 cu tree -w herdr-app              # AT-SPI elements (GTK only)
 cu read -w herdr-app              # screenshot + OCR into text
-cu type "hello" -w herdr-app
+cu type "hello" -w herdr-app      # type into a window
+cu type "SELECT 1" -w herdr-app --submit   # type and press Return, one process
 cu key ctrl+s
+cu move 800 500                   # absolute pointer position, closed-loop
 ```
 
 Every subcommand takes `--json`. Exit codes are `0` ok, `1` a capability failed, `2` a

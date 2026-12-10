@@ -197,11 +197,23 @@ class Session:
 
     # -- keyboard ---------------------------------------------------------
 
-    def type_text(self, text: str, *, window: str | None = None) -> dict[str, Any]:
+    def type_text(
+        self, text: str, *, window: str | None = None, submit: bool = False,
+        submit_key: str = "Return",
+    ) -> dict[str, Any]:
+        """Type `text`, optionally pressing the submit key in the same process.
+
+        Story 15: type then submit in one call, so a compositor focus change between two
+        process launches cannot send the submit key to the wrong window.
+        """
         if window is not None:
             self.focus(window)
         self.keyboard.type_text(text)
-        return {"typed": len(text), "window": window}
+        sent: list[str] = []
+        if submit:
+            self.key([submit_key])
+            sent.append(submit_key)
+        return {"typed": len(text), "window": window, "keys": sent}
 
     def key(self, tokens: Sequence[str], *, window: str | None = None) -> dict[str, Any]:
         from .keyboard import Wtype

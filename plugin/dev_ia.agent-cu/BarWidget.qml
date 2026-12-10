@@ -8,30 +8,43 @@ import qs.Ui
 // A bar marker for the agent computer-use driver (`cu`).
 //
 // The widget runs `cu doctor --json` on a timer and paints one glyph:
-//   green/foreground  every capability this desktop has is live
-//   urgent            a capability the driver claims to have is missing
-//   dim               `cu` is not on PATH (nothing to report)
+//   foreground  every capability this desktop has is live
+//   urgent      a capability the driver claims to have is missing, or cu failed
+//   dim         `cu` is not on PATH (nothing to report)
 //
 // Left click opens a card with the report; the card is read-only text, so the
 // driver stays the only thing that can change state. See docs/omarchy-plugin.md.
+//
+// Three failure shapes are distinct, because they need different actions from the
+// human, and the first version of this widget conflated all three into "not
+// installed" (Codex QA finding on 2026-12-10):
+//   absent   — `command -v cu` found nothing: install the driver.
+//   failed   — `cu` exists and exited non-zero or printed malformed JSON: the
+//              driver is broken; run it in a terminal to see why.
+//   stale    — the process did not finish within `timeoutSec`: doctor is hung.
+//   missing  — doctor ran and said a capability is missing: a package or a
+//              permission is missing, the driver itself is fine.
 BarWidget {
   id: root
   moduleName: "dev_ia.agent-cu"
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  // "ok" | "degraded" | "missing" | "absent" | "loading"
+  // "ok" | "degraded" | "missing" | "absent" | "failed" | "stale" | "loading"
   readonly property string status: {
     if (!report.available) return "absent"
+    if (report.stale) return "stale"
     if (!report.loaded) return "loading"
+    if (report.failed) return "failed"
     return report.healthy ? "ok" : "missing"
   }
-  readonly property bool alarming: status === "missing"
+  readonly property bool alarming: status === "missing" || status === "failed" || status === "stale"
   readonly property bool ready: status === "ok"
   readonly property string glyph: {
     if (status === "absent") return "\u{F167A}"   // md-robot_outline
     if (status === "loading") return "\u{F06A9}"  // md-robot
     if (status === "missing") return "\u{F0CFD}"  // md-cursor_default_click
+    if (status === "failed" || status === "stale") return "\u{F071}"  // md-alert
     return "\u{F06A9}"                            // md-robot
   }
   readonly property string label: root.showText ? " " + report.shortSummary : ""
@@ -40,6 +53,9 @@ BarWidget {
   // --set showText=true` can flip it for a preview.
   property bool showText: root.setting("showText", false)
   property int refreshIntervalSec: Math.max(15, Number(root.setting("refreshIntervalSec", 300)))
+  // `cu doctor` is cheap, but a hung probe must not leave a spinner on the bar
+  // forever. Derived from the refresh interval so it can be preview-tuned too.
+  property int timeoutSec: Math.max(5, Math.min(60, Math.round(root.refreshIntervalSec / 4)))
 
   function refresh() { report.refresh() }
 
@@ -58,8 +74,12 @@ BarWidget {
 
   Process {
     id: report
-    property bool available: true
+    // `available` is decided by an explicit `command -v` run, not by doctor's exit
+    // status, so a broken doctor is never read as a missing binary.
+    property bool available: false
     property bool loaded: false
+    property bool failed: false
+    property bool stale: false
     property bool healthy: false
     property int okCount: 0
     property int degradedCount: 0
@@ -67,26 +87,55 @@ BarWidget {
     property string shortSummary: ""
 
     function refresh() {
-      if (!report.available) { interval.stop(); return }
+      if (!available) { interval.stop(); return }
+      report.stale = false
       if (!running) running = true
     }
 
-    command: ["sh", "-lc", "command -v cu >/dev/null 2>&1 && cu doctor --json || echo '__absent__'"]
+    // The sentinel is produced only by the explicit presence check; doctor's own
+    // output is left untouched so its exit status can be judged.
+    command: ["sh", "-lc",
+      "command -v cu >/dev/null 2>&1 || { echo '__absent__'; exit 0; }; " +
+      "command -v timeout >/dev/null 2>&1 && exec timeout " + root.timeoutSec + " cu doctor --json " +
+      "|| exec cu doctor --json"]
     stdinEnabled: false
+
+    onExited: function(exitCode, exitStatus) {
+      // A hit timeout kills with SIGTERM (or SIGKILL); `timeout` itself reports 124.
+      if (exitCode === 124 || exitCode === 137) {
+        report.stale = true
+        report.loaded = true
+        report.failed = false
+        report.shortSummary = "hung"
+      } else if (exitCode !== 0) {
+        report.stale = false
+        report.loaded = true
+        report.failed = true
+        report.shortSummary = "error"
+      }
+    }
 
     stdout: StdioCollector {
       onStreamFinished: {
         var payload = String(text || "").trim()
-        if (payload === "__absent__" || payload === "") {
+        if (payload === "__absent__") {
           report.available = false
           report.loaded = true
           report.healthy = false
+          report.failed = false
+          report.stale = false
           report.shortSummary = ""
           interval.stop()
           return
         }
+        report.available = true
         var data
-        try { data = JSON.parse(payload) } catch (e) { return }
+        try { data = JSON.parse(payload) } catch (e) {
+          report.loaded = true
+          report.failed = true
+          report.shortSummary = "bad output"
+          return
+        }
         var rows = (data && data.capabilities) || []
         var ok = 0, deg = 0, miss = 0
         for (var i = 0; i < rows.length; i++) {
@@ -100,7 +149,8 @@ BarWidget {
         report.missingCount = miss
         report.healthy = !!data.healthy
         report.loaded = true
-        report.available = true
+        report.failed = false
+        report.stale = false
         report.shortSummary = miss > 0 ? (miss + " missing") : "ready"
       }
     }
@@ -115,6 +165,8 @@ BarWidget {
     tooltipText: {
       if (root.status === "absent") return "agent computer-use: cu not installed"
       if (root.status === "loading") return "agent computer-use: checking…"
+      if (root.status === "stale") return "agent computer-use: cu doctor is hung"
+      if (root.status === "failed") return "agent computer-use: cu doctor failed — see the card"
       var head = root.ready ? "agent computer-use: ready"
                             : "agent computer-use: " + report.missingCount + " capability missing"
       return head + "  (" + report.okCount + " ok, " + report.degradedCount + " degraded)"
@@ -149,10 +201,12 @@ BarWidget {
       Text {
         width: parent.width
         textFormat: Text.PlainText
-        text: root.status === "absent"     ? "cu is not installed"
-            : root.status === "loading"    ? "checking the driver…"
-            : root.ready                   ? "computer-use driver is ready"
-                                           : "computer-use driver is degraded"
+        text: root.status === "absent"  ? "cu is not installed"
+            : root.status === "stale"   ? "cu doctor is hung"
+            : root.status === "failed"  ? "cu doctor failed"
+            : root.status === "loading" ? "checking the driver…"
+            : root.ready                ? "computer-use driver is ready"
+                                        : "computer-use driver is degraded"
         color: Commons.Color.popups.text
         font.family: Style.font.family
         font.pixelSize: Style.font.subtitle
@@ -175,10 +229,14 @@ BarWidget {
 
       Text {
         width: parent.width
-        visible: root.status !== "absent"
         textFormat: Text.PlainText
-        text: "Run `cu doctor` in a terminal for the evidence and the fix line. "
-              + "`cu shot`, `cu click`, `cu type` and `cu read` drive the desktop."
+        text: root.status === "absent" ? "Install it from ~/Projects/agent-cu with ./scripts/install.sh."
+            : root.status === "stale"  ? "The probe did not answer within " + root.timeoutSec
+                                         + "s. Run `cu doctor` in a terminal to see where it blocks."
+            : root.status === "failed" ? "`cu doctor` exited non-zero or printed malformed JSON. "
+                                         + "Run it in a terminal for the traceback."
+                                       : "Run `cu doctor` in a terminal for the evidence and the fix line. "
+                                         + "`cu shot`, `cu click`, `cu type` and `cu read` drive the desktop."
         color: Commons.Color.popups.text
         opacity: 0.7
         font.family: Style.font.family

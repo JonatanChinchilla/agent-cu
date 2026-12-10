@@ -91,8 +91,9 @@ cu focus <query>
 cu shot [--window <query> | --geometry x,y wxh] [--out PATH] [--scale S] [--json]
 cu tree [--window <query>] [--depth N] [--json]
 cu click <query> [--element PATH | --at x,y] [--button left|right] [--json]
-cu type <text> [--window <query>]
-cu key <keys...> [--window <query>]
+cu move <x> <y> [--json]
+cu type <text> [--window <query>] [--submit] [--submit-key KEY] [--json]
+cu key <keys...> [--window <query>] [--json]
 cu read [--window <query>] [--json]
 ```
 

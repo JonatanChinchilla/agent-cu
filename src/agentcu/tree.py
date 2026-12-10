@@ -267,11 +267,30 @@ class AtspiTree:
     def _node_at(self, window: Window, path: str):
         root = self._application_for(window)
         node = root
-        for part in path.split("/"):
-            if part in ("", "0"):
-                continue
+        # Paths are the walk's own form: "0" is the root, "0/1/2" is child 2 of child 1.
+        # Only the leading component names the root and is skipped; every component after
+        # it is an index, including "0". A bare "0/0" must therefore descend into child 0,
+        # not return the root — skipping every "0" resolves `cu click --element 0/0` to the
+        # wrong node (and "0/0/1" to a sibling instead of a child of child 0).
+        parts = [part for part in path.split("/") if part != ""]
+        if parts and parts[0] == "0":
+            parts = parts[1:]
+        elif parts and parts[0] != "0":
+            raise MissingCapability(
+                f"element path {path} is not an AT-SPI path (it must start at the root, "
+                'like "0/1/2")',
+                capability="tree",
+            )
+        for part in parts:
             try:
-                node = node.get_child_at_index(int(part))
+                index = int(part)
+            except ValueError as exc:
+                raise MissingCapability(
+                    f"element path {path} has a non-numeric component {part!r}",
+                    capability="tree",
+                ) from exc
+            try:
+                node = node.get_child_at_index(index)
             except Exception as exc:  # noqa: BLE001
                 raise MissingCapability(
                     f"element path {path} is stale under {window.class_!r}: {exc}",

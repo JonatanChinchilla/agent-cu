@@ -18,7 +18,10 @@ def test_shot_of_a_window_uses_the_window_geometry(desktop):
 def test_shot_carries_the_monitor_scale_and_pixel_size(desktop):
     shot = desktop["session"].shot(window="class:herdr-app", out=Path("/tmp/agent-cu-tests/w.png"))
     assert shot.scale == 1.6
-    assert shot.pixels == (round(1296 * 1.6), round(958 * 1.6))
+    # the real shot on this 1.6 monitor: 1296x958 logical -> 2073x1532 pixels (grim
+    # floors), not the 2074x1533 that round() would predict
+    assert shot.pixels == (2073, 1532)
+    assert shot.geometry.contains(*shot.to_desktop(shot.pixels[0] // 2, shot.pixels[1] // 2))
 
 
 def test_pixel_coordinate_maps_back_into_the_window(desktop):

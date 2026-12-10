@@ -13,12 +13,20 @@ The repo folder is the source of truth; `scripts/install-plugin.sh` copies it to
 | state | glyph | meaning |
 |---|---|---|
 | ok | `md-robot` | every capability on this desktop is live |
-| missing | `md-cursor_default_click`, urgent | a capability the driver needs is missing |
+| missing | `md-cursor_default_click`, urgent | doctor ran and a capability it needs is missing |
+| failed | `md-alert`, urgent | `cu` exists but doctor exited non-zero or printed malformed JSON |
+| stale | `md-alert`, urgent | doctor did not finish within `timeoutSec` |
 | absent | `md-robot_outline`, dim | `cu` is not on `$PATH` |
 
 Left click opens a card that reads *"N ok · M degraded · K missing"* and points at
 `cu doctor` for the evidence. The tooltip carries the same headline. Right click does
 nothing (there is no state to reset).
+
+The four failure states are deliberately distinct: they need different actions from the
+human. *absent* means install the driver, *failed* and *stale* mean the driver is broken
+(run it in a terminal), *missing* means a package or a permission is missing while the
+driver itself is fine. An earlier version collapsed all of them into "not installed",
+which sent the human to reinstall a driver that was already there (Codex QA, 2026-12-10).
 
 The widget runs the check on a timer (`refreshIntervalSec`, default 300, minimum 15) and
 stops the timer when `cu` is absent, so a machine without the driver costs one failed
@@ -30,6 +38,10 @@ lookup and then nothing.
 
 - `refreshIntervalSec` — integer, 15–3600, default 300.
 - `showText` — toggles the word "ready" beside the glyph.
+
+The widget also derives `timeoutSec` from `refreshIntervalSec` (a quarter of it, clamped
+to 5–60 s) and runs `cu doctor` under `timeout`; a hung probe becomes the *stale* state
+instead of a spinner that never resolves.
 
 It uses `activation: "on-demand"` and `allowMultiple: false`, matching `dev_ia.agents`.
 

@@ -112,7 +112,11 @@ class FakeScreen:
         self.calls.append((geometry.as_grim(), out, scale))
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 25)
-        return (round(geometry.width * effective), round(geometry.height * effective))
+        # grim rasterises with floor, observed on this monitor: 1296*1.6 = 2073.6 ->
+        # 2073 and 958*1.6 = 1532.8 -> 1532. round() would give one pixel too many.
+        import math
+
+        return (math.floor(geometry.width * effective), math.floor(geometry.height * effective))
 
 
 class FakeKeyboard:

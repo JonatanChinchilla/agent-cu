@@ -100,9 +100,14 @@ class UInputCursor:
         code = getattr(ecodes, BUTTONS.get(button.lower(), "BTN_LEFT"))
         device.write(ecodes.EV_KEY, code, 1)
         device.syn()
-        time.sleep(0.02)
-        device.write(ecodes.EV_KEY, code, 0)
-        device.syn()
+        try:
+            time.sleep(0.02)
+        finally:
+            # The release must happen even if the sleep is interrupted, or a caller that
+            # Ctrl-Cs mid-click leaves the virtual button held until the device is torn
+            # down — and on the desktop that reads as a stuck left mouse button.
+            device.write(ecodes.EV_KEY, code, 0)
+            device.syn()
 
     def _require(self):
         if self._device is None or self._ecodes is None:

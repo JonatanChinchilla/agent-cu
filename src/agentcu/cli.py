@@ -59,9 +59,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--action", help="element action name (default: activate)")
     p.add_argument("--json", action="store_true")
 
-    p = sub.add_parser("type", help="type text into the focused window")
+    p = sub.add_parser("type", help="type text into the focused window (optionally submit)")
     p.add_argument("text")
     p.add_argument("--window", "-w", help="focus this window first")
+    p.add_argument(
+        "--submit", action="store_true",
+        help="press Return after the text, in the same process (story 15)",
+    )
+    p.add_argument(
+        "--submit-key", default="Return",
+        help="the key that submits (default: Return); use with --submit",
+    )
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("key", help="press named keys or chords")
@@ -185,8 +193,15 @@ def _dispatch(session: Session, args: argparse.Namespace) -> tuple[Any, str]:
         return None, f"clicked {result['button']} at {result['at'][0]},{result['at'][1]}"
 
     if command == "type":
-        result = session.type_text(args.text, window=args.window)
-        return (result, "") if args.json else (None, f"typed {result['typed']} chars")
+        result = session.type_text(
+            args.text, window=args.window, submit=args.submit, submit_key=args.submit_key
+        )
+        if args.json:
+            return result, ""
+        detail = f"typed {result['typed']} chars"
+        if result["keys"]:
+            detail += f"; submitted with {' '.join(result['keys'])}"
+        return None, detail
 
     if command == "key":
         result = session.key(args.keys, window=args.window)

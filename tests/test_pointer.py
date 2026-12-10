@@ -84,3 +84,42 @@ def test_click_on_an_element_path_invokes_the_element_action(desktop):
     assert result["mode"] == "element"
     assert desktop["tree"].invocations == [("0x556e2d6a4100", "0/0", None)]
     assert desktop["cursor"].clicks == []
+
+
+# --- a failed click must not leave the button held -------------------------
+#
+# Regression for the Codex QA finding of 2026-12-10: `UInputCursor.click` sent
+# button-down, slept, then sent button-up with no `finally`, so an interrupt in
+# that window left the virtual button pressed until teardown.
+
+
+class _RecordingDevice:
+    def __init__(self) -> None:
+        self.events: list[tuple] = []
+
+    def write(self, kind, code, value):
+        self.events.append((kind, code, value))
+
+    def syn(self):
+        self.events.append(("syn",))
+
+
+def test_click_releases_the_button_even_if_the_sleep_is_interrupted(monkeypatch):
+    from agentcu import uinput as uinput_mod
+
+    cursor = uinput_mod.UInputCursor(hypr=None)
+    device = _RecordingDevice()
+    ecodes = uinput_mod._evdev()[1]
+    monkeypatch.setattr(cursor, "_require", lambda: (device, ecodes))
+
+    real_sleep = uinput_mod.time.sleep
+
+    def interrupted(_seconds):
+        raise KeyboardInterrupt("the user pressed Ctrl-C mid-click")
+
+    monkeypatch.setattr(uinput_mod.time, "sleep", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        cursor.click("left")
+
+    values = [value for kind, _code, value in (e for e in device.events if e[0] != "syn")]
+    assert values == [1, 0], "button-down must be followed by button-up despite the interrupt"

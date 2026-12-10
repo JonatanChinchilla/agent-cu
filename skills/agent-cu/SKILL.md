@@ -109,13 +109,17 @@ you want when the GUI exposes a tree.
 ```bash
 cu type "import os"                      # into whatever has focus
 cu type "SELECT 1" -w 0x556e…            # focus the window first, then type
+cu type "SELECT 1" -w 0x556e… --submit   # type and press Return in one process
+cu type "go" --submit-key ctrl+Return    # a different submit key
 cu key Return
 cu key ctrl+shift+c Escape Page_Down
 cu key --window herdr-app ctrl+s
 ```
 
 `wtype` writes into the focused window only. `cu type -w <query>` focuses first, and
-multiline text is sent line by line with `Return` between lines.
+multiline text is sent line by line with `Return` between lines. Use `--submit` rather
+than a separate `cu key Return` whenever the text and the submit must not be split: two
+separate process launches leave a gap in which the compositor can move focus.
 
 ## Reading a window
 
