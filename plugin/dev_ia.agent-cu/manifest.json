@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "dev_ia.agent-cu",
+  "name": "Agent Computer Use",
+  "version": "1.0.0",
+  "author": "dev_ia",
+  "license": "MIT",
+  "description": "Shows whether the agent computer-use driver (cu) is ready on this desktop, and opens the doctor report.",
+  "homepage": "https://github.com/JonatanChinchilla/agent-cu",
+  "kinds": ["bar-widget"],
+  "activation": "on-demand",
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Agent CU",
+    "description": "A bar marker for the computer-use driver: green when every capability is live, urgent when one is missing; click for the report.",
+    "category": "AI",
+    "aliases": ["cu", "computer-use", "driver"],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": { "refreshIntervalSec": 300, "showText": false },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 15,
+        "max": 3600,
+        "step": 15,
+        "defaultValue": 300
+      },
+      {
+        "key": "showText",
+        "type": "bool",
+        "label": "Show the word 'cu' beside the icon",
+        "defaultValue": false
+      }
+    ]
+  }
+}
