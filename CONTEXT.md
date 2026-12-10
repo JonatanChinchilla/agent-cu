@@ -15,7 +15,8 @@ from the pieces that *do* work here, verified on 2026-12-10:
 |---|---|
 | `hyprctl clients -j` / `activewindow -j` / `cursorpos` | reliable |
 | `hyprctl dispatch <verb> ...` | **broken** on Hyprland 0.57.2 (Lua config): `')' expected near ...` |
-| `hyprctl repl` + `hl.dsp.event("<verb> args")` | works, this is the focus/move path |
+| `hyprctl repl` + `hl.dispatch(hl.dsp.focus({window = "address:..."}))` | works, this is the focus path |
+| `hl.dsp.event("focuswindow address:...")` in the same REPL | **no-op** — prints a Dispatcher, never moves focus |
 | `wtype` | types real text into the focused window |
 | `grim -g "x,y WxH"` | captures; output is multiplied by the monitor scale |
 | `/dev/uinput` + `python-evdev` | pointer injection works with the `dev_ia` ACL, no root |

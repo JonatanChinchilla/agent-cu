@@ -24,7 +24,7 @@ def probe(session, *, pointer_probe: bool = True) -> Doctor:
             report.add("focus", Doctor.OK, detail)
         except Exception as exc:  # noqa: BLE001 - any failure is the verdict
             report.add("focus", Doctor.MISSING, str(exc),
-                       fix="hyprctl repl must answer hl.dsp.event(...)")
+                       fix="hyprctl repl must answer hl.dispatch(hl.dsp.focus(...))")
     else:
         report.add("focus", Doctor.MISSING, "hyprctl unavailable")
 

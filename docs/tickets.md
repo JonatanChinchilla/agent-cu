@@ -1,5 +1,7 @@
 # Tickets — `agent-cu`
 
+**All of T1..T9 implemented on 2026-12-10**; unit suite 48 green, 7 gated integration tests green on this desktop, Codex QA report in `docs/qa/codex-report.md`.
+
 Tracer-bullet slices. Each is demoable on its own and sized for one context window.
 `Blocked by` names only tickets that genuinely gate it.
 
@@ -12,8 +14,11 @@ Tracer-bullet slices. Each is demoable on its own and sized for one context wind
 ## T2 — `cu focus <query>`
 - **Blocked by**: T1
 - **Delivers**: `Query` resolution with precedence and `AmbiguousQuery`, focus through
-  `hyprctl repl` + `hl.dsp.event("focuswindow address:...")`, verified with
-  `activewindow`. Demo: focus a GTK probe window by title, then `active` matches it.
+  `hyprctl repl` + `hl.dispatch(hl.dsp.focus({window = "address:..."}))`, verified with
+  `activewindow`. Demo: focus a window by address, then `active` matches it.
+  **Correction (2026-12-10):** `hl.dsp.event("focuswindow address:...")` prints a
+  Dispatcher inside the REPL but does not move focus. The working call is
+  `hl.dispatch(hl.dsp.focus(...))`. See ADR 0001.
 
 ## T3 — `cu shot`
 - **Blocked by**: T1

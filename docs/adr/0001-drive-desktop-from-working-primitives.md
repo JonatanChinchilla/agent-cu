@@ -26,3 +26,18 @@ OCR with tesseract covers windows with no tree.
   round trips per click but survives libinput acceleration.
 - We accept GTK-only element trees. Anything Electron, Qt or terminal falls back to
   geometry plus OCR.
+
+## Amendment (2026-12-10, found while implementing)
+
+`hyprctl repl` accepts two shapes that look equivalent and are not:
+
+- `hl.dsp.event("focuswindow address:0x...")` — returns `HL.Dispatcher(event)` and is a
+  **no-op**. Verified by focusing a non-active window this way and reading
+  `hyprctl activewindow -j` back: the previously active window was still active.
+- `hl.dispatch(hl.dsp.focus({window = "address:0x..."}))` — actually moves focus. The
+  same check shows the target window active afterwards, on its own workspace.
+
+So the focus path in this driver is the second one. `hl.dsp.focus` accepts the same
+criteria the driver's CLI accepts: `address:`, `class:`, `title:`. A non-linear cursor
+also means a *single* absolute placement is impossible; see ADR 0002. And `hyprctl
+dispatch <verb> ...` stays broken (the error message itself points at `hl.dispatch`).

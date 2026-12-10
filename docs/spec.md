@@ -93,8 +93,10 @@ Omarchy bar plugin shows the driver's health at a glance.
   raise `AmbiguousQuery` with candidates.
 - **Geometry**: logical layout coordinates throughout. `Shot` carries `scale` so the
   pixel space of the PNG is recoverable; `cu shot --scale` overrides the probed value.
-- **Focus**: `hl.dsp.event("focuswindow address:0x...")` through `hyprctl repl`, because
-  `hyprctl dispatch focuswindow` is broken on Hyprland 0.57.2.
+- **Focus**: `hl.dispatch(hl.dsp.focus({window = "address:0x..."}))` through `hyprctl repl`,
+  because `hyprctl dispatch focuswindow` is broken on Hyprland 0.57.2. The REPL also
+  accepts `hl.dsp.event("focuswindow address:...")` but that prints a Dispatcher and does
+  not move focus — see ADR 0001.
 - **Keyboard**: `wtype` for text, `wtype -k <Key>` for named keys, `-M/-m` for chords.
   Multiline text is split into per-line `wtype` calls separated by `Return`.
 - **Tree**: AT-SPI through `python-gi`, walked to a depth limit, each element identified
