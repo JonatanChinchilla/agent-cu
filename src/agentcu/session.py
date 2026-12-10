@@ -349,20 +349,40 @@ class Session:
                 raise UsageError("a screenshot pixel needs both --shot and --pixel")
             if at is not None or point is not None:
                 raise UsageError("--pixel cannot be combined with --point or --at")
-            record = shot_record(shot, self.hypr)
-            geometry = (
-                target.geometry if target is not None
-                else self.hypr.desktop().bounding_box()
-            )
-            # The recorded scale is authoritative: it is what grim rasterised with, which
-            # `--scale` may have raised above the monitor's own (third pass).
-            effective = float(scale) if scale is not None else record.scale
             try:
                 pixel_size = png_size(shot)
             except (OSError, ValueError) as error:
                 raise StaleTarget(
                     f"{shot.name} is not a readable PNG ({error}); retake it with `cu shot`"
                 ) from error
+            record = shot_record(shot, self.hypr)
+            if target is None and record.window is not None:
+                # The sidecar names the window it was taken for: validate that owner even
+                # when the caller omitted the query, or a moved window's shot silently
+                # becomes a desktop click at stale coordinates (Codex fourth pass).
+                owner = None
+                for candidate in self.windows():
+                    if candidate.address == record.window:
+                        owner = candidate
+                        break
+                if owner is None:
+                    raise StaleTarget(
+                        f"{shot.name} was captured for address:{record.window}, which is "
+                        "gone; take a fresh `cu shot`"
+                    )
+                target = owner
+            geometry = (
+                target.geometry if target is not None
+                else self.hypr.desktop().bounding_box()
+            )
+            if not (0 <= pixel[0] < pixel_size[0] and 0 <= pixel[1] < pixel_size[1]):
+                raise StaleTarget(
+                    f"pixel {pixel[0]:g},{pixel[1]:g} is outside {shot.name} "
+                    f"({pixel_size[0]}x{pixel_size[1]} px); pick a pixel inside the image"
+                )
+            # The recorded scale is authoritative: it is what grim rasterised with, which
+            # `--scale` may have raised above the monitor's own (third pass).
+            effective = float(scale) if scale is not None else record.scale
             if record.pixels is not None and pixel_size != record.pixels:
                 raise StaleTarget(
                     f"{shot.name} is {pixel_size[0]}x{pixel_size[1]} px but it was captured "

@@ -426,3 +426,41 @@ def test_a_no_sidecar_shot_removes_metadata_from_an_older_image():
     assert out.with_suffix(".png.json").exists()
     session.shot(window=window.address, out=out, sidecar=False)
     assert not out.with_suffix(".png.json").exists(), "an old sidecar must not pair with a new PNG"
+
+
+# --- Codex fourth pass: no query must not bypass the sidecar ----------------
+
+
+def test_a_shot_without_a_query_still_validates_its_owner():
+    session, window = _one_window_session()
+    out = Path("/tmp/agent-cu-tests/no-query.png")
+    session.shot(window=window.address, out=out)
+    moved = Window.from_hypr({
+        "address": window.address, "class": "editor", "title": "notes",
+        "at": [700, 287], "size": [1296, 958], "workspace": {"id": 1},
+        "monitor": 1, "xwayland": False, "mapped": True,
+    })
+    session.hypr.replace([moved])
+    with pytest.raises(StaleTarget) as caught:
+        session.resolve_point(shot=out, pixel=(160, 96))
+    assert "312,287 1296x958" in str(caught.value)
+    assert "700,287 1296x958" in str(caught.value)
+
+
+def test_a_pixel_outside_the_png_is_stale_even_without_a_query():
+    session, window = _one_window_session()
+    out = Path("/tmp/agent-cu-tests/outside-png.png")
+    shot = session.shot(window=window.address, out=out)
+    with pytest.raises(StaleTarget) as caught:
+        session.resolve_point(shot=out, pixel=(shot.pixels[0] + 10, 96))
+    assert "outside" in str(caught.value) and str(shot.pixels[0]) in str(caught.value)
+
+
+def test_a_shot_whose_owner_has_gone_is_stale():
+    session, window = _one_window_session()
+    out = Path("/tmp/agent-cu-tests/gone-owner.png")
+    session.shot(window=window.address, out=out)
+    session.hypr.replace([])
+    with pytest.raises(StaleTarget) as caught:
+        session.resolve_point(shot=out, pixel=(160, 96))
+    assert window.address in str(caught.value)

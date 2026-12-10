@@ -24,6 +24,7 @@ def main() -> int:
     parser.add_argument("--log", default="/tmp/agent-cu/probe.log")
     parser.add_argument("--ready", default="/tmp/agent-cu/probe.ready")
     parser.add_argument("--title", default="agent-cu probe")
+    parser.add_argument("--small-text", help="render this label in 6 pt white-on-black for OCR")
     args = parser.parse_args()
 
     log_path = args.log
@@ -36,6 +37,27 @@ def main() -> int:
 
     window = Gtk.Window(title=args.title)
     window.set_default_size(520, 240)
+    if args.small_text:
+        # A real rendered 6 pt label, not a resized image fed straight to tesseract:
+        # `read --upscale` must capture the window at higher density to OCR it reliably.
+        css = (
+            b"window { background-color: white; }"
+            b"label { color: black; font-size: 4pt; }"
+        )
+        provider = Gtk.CssProvider()
+        provider.load_from_data(css)
+        from gi.repository import Gdk
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        label = Gtk.Label(label=args.small_text, xalign=0.0, yalign=0.0)
+        window.add(label)
+        window.connect("destroy", Gtk.main_quit)
+        window.show_all()
+        with open(args.ready, "w", encoding="utf-8") as handle:
+            handle.write("1")
+        Gtk.main()
+        return 0
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 
     entry = Gtk.Entry()

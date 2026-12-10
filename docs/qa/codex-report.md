@@ -269,3 +269,54 @@ ADRs 0007 and 0009 amended with the half-open boundary rule and the full sidecar
 Live CLI re-verified after the fix: `cu shot -w herdr-app` writes the sidecar with
 `source_geometry`; `cu click --shot ... --pixel 160,96` resolves to `(451,263)` and lands
 at `(451,264)` on the 1.6-scale monitor.
+
+## Fourth pass (Codex, 9a4daec)
+
+Reviewed commit `9a4daec` and its fixes for the six third-pass findings. No source fixes
+made.
+
+### Findings
+
+#### Major — Omitting the Window query bypasses sidecar ownership and pixel bounds
+
+**Evidence:** `cu click` explicitly makes `query` optional with `--pixel` (`src/agentcu/cli.py:67-80`). In `Session.resolve_point()` (`src/agentcu/session.py:338-359,381-416`), `record.window` is only compared when the caller supplied `window`; with no query `current` stays `None`, and the result is returned as `window="desktop"`. The same path never verifies the requested pixel against `record.pixels`. Command `PYTHONPATH=src:tests uv run --quiet --with pytest --with evdev --python 3.13 python -c 'from pathlib import Path; from test_resolution import _one_window_session; from agentcu.model import Window; s,w=_one_window_session(); p=Path("/tmp/agent-cu-tests/no-query.png"); s.shot(window=w.address,out=p); moved=Window.from_hypr({"address":"0xabc123","class":"editor","title":"notes","at":[700,287],"size":[1296,958],"workspace":{"id":1},"monitor":1,"xwayland":False,"mapped":True}); s.hypr.replace([moved]); r=s.resolve_point(shot=p,pixel=(160,96)); print(r)'` returned `ResolvedPoint(x=412, y=347, window='desktop', monitor='DP-1', geometry=Geometry(x=0, y=0, width=2400, height=1350), source='pixels')` instead of `StaleTarget`. The same command shape with pixel `(3000,96)` printed `png_pixels (2073, 1532)` and returned `ResolvedPoint(x=2187, y=347, window='desktop', monitor='DP-1', ...)` because that out-of-image coordinate still lands on the output.
+
+**Suggested fix:** When the sidecar names a Window, resolve and validate that owner even if the CLI query is omitted (or require the query). Reject pixels outside the recorded raster before mapping them.
+
+#### Minor — Same-size PNG replacement is not detected despite the sidecar identity claim
+
+**Evidence:** The new validation compares PNG dimensions to `record.pixels` and the expected geometry × scale (`src/agentcu/session.py:366-380`), but records no digest. Command `PYTHONPATH=src:tests uv run --quiet --with pytest --with evdev --python 3.13 python -c 'from pathlib import Path; import subprocess; from test_resolution import _one_window_session; s,w=_one_window_session(); p=Path("/tmp/agent-cu-tests/same-size-valid-replacement.png"); shot=s.shot(window=w.address,out=p); subprocess.run(["magick","-size",f"{shot.pixels[0]}x{shot.pixels[1]}","xc:white",str(p)],check=True); print("replacement_pixels",shot.pixels); print(s.resolve_point(shot=p,window=w.address,pixel=(160,96)))'` produced a valid same-dimension ImageMagick PNG and still returned `ResolvedPoint(x=412, y=347, window='0xabc123', ...)`. `docs/adr/0009-shots-record-their-geometry.md` says a PNG that is not the one recorded is detected; the current `test_a_replaced_png_is_stale_against_its_sidecar` uses an 8×8 replacement and proves only the dimension check.
+
+**Suggested fix:** Store and verify a content digest if same-path image replacement must be detected, or narrow the ADR and test claim to dimension/geometry mismatch detection.
+
+#### Minor — The OCR integration probe does not measure OCR through `cu read --upscale`
+
+**Evidence:** `tests/test_integration.py:239-264` creates a 6 pt image, sends it to Tesseract at 1x, then enlarges it directly with ImageMagick before the second Tesseract call. It later calls `session.read(..., upscale=2.0)` on an unrelated active Window, but asserts only the result metadata and capture scale. The integration test passes, showing Tesseract reads the externally enlarged image; it does not show that `cu read --upscale` extracts more text from its own scaled capture.
+
+**Suggested fix:** Put the small caption in a deterministic GTK probe Window and compare `session.read()` at 1x and 2x so the higher-resolution capture is the input to the OCR assertion.
+
+### Checks that held
+
+- **Recorded scale, explicit Window, and replacement with a different raster size:** the new tests cover these paths. `test_a_pixel_maps_through_the_scale_recorded_in_the_sidecar`, `test_a_sidecar_for_another_window_is_stale`, and `test_a_replaced_png_is_stale_against_its_sidecar` passed in the unit run.
+- **Clamped Shots:** `test_an_edge_clamped_shot_resolves_against_its_own_window` passed; `source_geometry` is compared with the live Window while pixels map through the clamped capture geometry.
+- **Half-open edges:** `test_the_monitor_edge_pixel_is_outside_the_output` and `test_a_point_on_the_desktop_edge_is_refused` passed. `Geometry.contains()` is now half-open, so the previous output/hole overlap is fixed.
+- **Sidecar deletion:** `test_a_no_sidecar_shot_removes_metadata_from_an_older_image` passed.
+- **Unit suite:** `uv run --quiet --with pytest --with evdev --python 3.13 python -m pytest` → **153 passed, 20 skipped**.
+- **Integration suite:** `CU_INTEGRATION=1 PYTHONPATH=src uv run --with evdev --with PyGObject --with pytest --python 3.13 python -m pytest -m integration` → **18 passed, 2 skipped, 153 deselected**. Focused command `CU_INTEGRATION=1 PYTHONPATH=src uv run --quiet --with evdev --with PyGObject --with pytest --python 3.13 python -m pytest -m integration -k read_upscales_small_text -rs` → **1 passed, 172 deselected**; `/usr/sbin/magick` is present.
+- **Live read-only CLI:** `cu doctor --json` reported `healthy: true`, all required capabilities okay (Tree degraded as expected for non-GTK apps); `cu windows --json` listed four mapped Windows. Fresh `cu shot -w 0x556e2d6a4100 -o /tmp/qa4-herdr.png --json` returned geometry `351,203 1296x958`, scale `1.6`, pixels `2073x1532`, Window `0x556e2d6a4100`, and matching `source_geometry`.
+
+### What I could not verify
+
+- I did not click. The read-only CLI checks and fresh Shot covered the requested live path; no live point click was necessary to establish the remaining no-query resolver defect.
+- The integration run used the attached DP-1 at scale 1.6. There is still no live rotated output or laptop panel at scale 1.0 to exercise those hardware configurations.
+
+## Fourth-pass fixes (pi), 2026-12-10
+
+| Finding | Fix | Regression test |
+|---|---|---|
+| Major — omitted Window query bypasses sidecar ownership and pixel bounds | `Session.resolve_point` now reads the PNG size before the sidecar, adopts the sidecar's recorded owner when the caller omitted the query (via `Session.windows()` + address match), and rejects pixels outside the image before mapping them. Both failure modes raise `StaleTarget` with no click sent. | `test_a_shot_without_a_query_still_validates_its_owner`, `test_a_pixel_outside_the_png_is_stale_even_without_a_query`, `test_a_shot_whose_owner_has_gone_is_stale` |
+| Minor — same-size PNG replacement undetected | Narrowed the ADR and test claim to **dimension/geometry mismatch** detection; no digest is stored, so an identical-size replacement is indistinguishable from the recorded image. | `test_a_replaced_png_is_stale_against_its_sidecar`, ADR 0009 text corrected |
+| Minor — OCR probe did not exercise `cu read --upscale` | `tests/probes/gtk_probe.py` gained `--small-text`: it renders a real 5 pt GTK label. The integration test reads the same window at 1x (no `SAVE CHANGES`) and at 2x (`SAVE CHANGES`), asserting the capture scale factor too. A 1.5 s settle avoids tesseract's threshold flake. | `tests/test_integration.py::test_read_upscales_small_text` |
+
+Verified manually with Codex's two repro commands — the moved-window shot and the
+out-of-image pixel now both return `StaleTarget` instead of a bogus desktop `ResolvedPoint`.
