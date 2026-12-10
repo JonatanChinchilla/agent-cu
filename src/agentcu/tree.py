@@ -8,10 +8,21 @@ not coordinates.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
+from pathlib import Path
 
 from .errors import MissingCapability
 from .model import Element, Geometry, Window
+
+# libatspi calls g_error() (which aborts the process, uncatchable from Python) when it
+# cannot reach the accessibility bus, so `get_desktop()` must never be called on a host
+# whose bus is unreachable. Check the bus here, in pure Python, first:
+#   1. AT_SPI_BUS_ADDRESS names it directly, when a caller set it.
+#   2. Otherwise the desktop's session bus hands it out at org.a11y.Bus.GetAddress.
+#   3. Failing both, the well-known socket under XDG_RUNTIME_DIR is the last witness.
+ATSPI_SOCKET_DIR = "at-spi"
+_DBUS_HEADER = 16  # bytes: endian, type, flags, version, body length, then the header
 
 KNOWN_ACTIONS = {
     "click": "activate",
@@ -19,6 +30,96 @@ KNOWN_ACTIONS = {
     "activate": "activate",
     "toggle": "toggle",
 }
+
+
+def _session_bus_path() -> Path | None:
+    """The desktop session bus socket, without importing anything."""
+    address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if address.startswith("unix:path="):
+        return Path(address.removeprefix("unix:path=").split(",", 1)[0])
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        candidate = Path(runtime) / "bus"
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _dotted_name(value: bytes) -> bytes:
+    """Marshal a D-Bus object path/interface name: length, name, NUL, alignment."""
+    raw = value + b"\x00"
+    out = len(raw).to_bytes(4, "little") + raw
+    return out + b"\x00" * (-len(out) % 8)
+
+
+def _bus_can_reach(path: Path) -> bool:
+    """Ask org.freedesktop.DBus on the session bus whether org.a11y.Bus is there.
+
+    One `Hello` and one `NameHasOwner`, hand-marshalled, so the check costs no
+    dependency and cannot itself abort the process. Any doubt reads as "no".
+    """
+    import socket
+    import struct
+
+    def message(serial: int, member: bytes, body: bytes = b"", signature: bytes = b"") -> bytes:
+        header = (
+            b"l" + struct.pack("<I", 1)          # little-endian protocol 1
+            + bytes([1])                          # method call
+            + bytes([0])                          # no flags
+            + bytes([1])                          # protocol version
+            + struct.pack("<I", len(body))        # body length
+            + struct.pack("<I", serial)           # serial
+            + struct.pack("<I", len(signature) + 1) + signature + b"\x00"
+            + struct.pack("<I", 1) + b"o\x00" + _dotted_name(b"/org/freedesktop/DBus")
+            + struct.pack("<I", 1) + b"s\x00" + _dotted_name(b"org.freedesktop.DBus")
+            + struct.pack("<I", 1) + b"s\x00" + _dotted_name(member)
+        )
+        return b"l" + struct.pack("<I", len(header)) + header + body
+
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        sock.connect(str(path))
+    except OSError:
+        return False
+    try:
+        sock.sendall(message(1, b"Hello"))
+        reply = sock.recv(4096)
+        if len(reply) < _DBUS_HEADER + 4:
+            return False
+        serial = struct.unpack("<I", reply[8:12])[0]
+        # The unique name is the body of Hello; its existence proves a real bus.
+        sock.sendall(message(2, b"NameHasOwner", b"o\x00" + _dotted_name(b"org.a11y.Bus")))
+        reply = sock.recv(4096)
+        if len(reply) <= _DBUS_HEADER:
+            return False
+        # A reply with a non-error type (2 = method return) carries the boolean true.
+        if reply[1] != 2:
+            return False
+        body = reply[_DBUS_HEADER:]
+        return bool(body and body[-1])
+    except Exception:  # noqa: BLE001 - any doubt is "not reachable"
+        return False
+    finally:
+        sock.close()
+
+
+def bus_reachable() -> tuple[bool, str]:
+    """Whether the accessibility bus looks reachable, so libatspi can be touched."""
+    direct = os.environ.get("AT_SPI_BUS_ADDRESS")
+    if direct:
+        return True, f"AT_SPI_BUS_ADDRESS={direct}"
+    session = _session_bus_path()
+    if session is not None and _bus_can_reach(session):
+        return True, "org.a11y.Bus is present on the session bus"
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    socket_dir = Path(runtime) / ATSPI_SOCKET_DIR if runtime else None
+    if socket_dir is not None and socket_dir.exists():
+        return True, f"accessibility sockets under {socket_dir}"
+    return False, (
+        "accessibility bus unreachable (no org.a11y.Bus on the session bus and no "
+        f"{socket_dir or 'at-spi'} sockets); libatspi would abort — skipping the tree probe"
+    )
 
 
 def _atspi():
@@ -51,6 +152,9 @@ class AtspiTree:
     # -- discovery --------------------------------------------------------
 
     def available(self) -> tuple[bool, str]:
+        reachable, why = bus_reachable()
+        if not reachable:
+            return False, why
         try:
             atspi = self.atspi
             desktop = atspi.get_desktop(0)
