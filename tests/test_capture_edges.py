@@ -81,3 +81,33 @@ def test_whole_desktop_capture_is_never_clamped(desktop):
     shot = desktop["session"].shot(out=OUT)
     assert shot.geometry.as_grim() == "0,0 2400x1350"
     assert desktop["screen"].calls[-1][0] == "0,0 2400x1350"
+
+
+def test_a_window_outside_its_own_monitor_is_refused(desktop):
+    """Clamping uses the window's OWN monitor, not the union of all outputs.
+
+    A window Hyprland reports on monitor 7 but positioned far from monitor 7's rectangle is
+    a stale layout; capturing it would silently produce another output's pixels.
+    """
+    from agentcu.model import Monitor
+
+    desktop["hypr"]._monitors = [
+        Monitor(name="ODD", id=7, geometry=Geometry(5000, 5000, 1920, 1080), scale=1.0, focused=True)
+    ]
+    desktop["hypr"].replace([_window(monitor=7, geometry=Geometry(9000, 9000, 400, 300))])
+    with pytest.raises(UsageError) as caught:
+        desktop["session"].shot(window="class:herdr-app", out=OUT)
+    assert "outside every output" in str(caught.value)
+    assert desktop["screen"].calls == []
+
+
+def test_a_window_at_its_monitor_s_origin_is_kept_whole(desktop):
+    from agentcu.model import Monitor
+
+    desktop["hypr"]._monitors = [
+        Monitor(name="OFF", id=7, geometry=Geometry(1920, 0, 1920, 1080), scale=1.0, focused=True)
+    ]
+    desktop["hypr"].replace([_window(monitor=7, geometry=Geometry(1920, 0, 1000, 800))])
+    shot = desktop["session"].shot(window="class:herdr-app", out=OUT)
+    assert shot.geometry.as_grim() == "1920,0 1000x800"
+    assert shot.scale == 1.0
