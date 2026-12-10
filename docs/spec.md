@@ -93,6 +93,13 @@ Omarchy bar plugin shows the driver's health at a glance.
   raise `AmbiguousQuery` with candidates.
 - **Geometry**: logical layout coordinates throughout. `Shot` carries `scale` so the
   pixel space of the PNG is recoverable; `cu shot --scale` overrides the probed value.
+  A monitor's logical rectangle is its device size divided by its scale (ADR 0006), and
+  `Desktop` is the one authority on that scale (ADR 0005). A window is clamped to the
+  monitor owning it before `grim` sees it; a zero-area window or one off every output
+  raises a `UsageError` naming it.
+- **Pointer lifetime**: the `uinput` device is opened per pointer call and closed in a
+  `finally`, and pointer calls are serialised by a process-wide reentrant lock (ADR 0002,
+  amendment). `PointerError` carries `target` and `reached` as fields.
 - **Focus**: `hl.dispatch(hl.dsp.focus({window = "address:0x..."}))` through `hyprctl repl`,
   because `hyprctl dispatch focuswindow` is broken on Hyprland 0.57.2. The REPL also
   accepts `hl.dsp.event("focuswindow address:...")` but that prints a Dispatcher and does
@@ -118,9 +125,12 @@ Omarchy bar plugin shows the driver's health at a glance.
 - The pointer loop is tested with a fake cursor that applies a *non-linear* gain
   (`moved = round(delta * 0.5) + 1`) so a naive one-shot implementation fails the test.
 - Geometry mapping is tested with scale 1.6 — the real value of this monitor — asserting
-  `pixels == round(logical * 1.6)`.
+  `pixels == floor(logical * 1.6)`, and with a second monitor at scale 1.0 to prove the
+  scale comes from the monitor owning the window.
 - Integration tests are marked `@pytest.mark.integration` and skipped unless
-  `CU_INTEGRATION=1`; they may take a real shot and list real windows, never click.
+  `CU_INTEGRATION=1`; they may take a real shot, list real windows, move the pointer and
+  type into a GTK probe window (`tests/probes/gtk_probe.py`), which records what arrived
+  through its own `changed` handlers. A test that needs a second monitor skips itself.
 
 ## Out of Scope
 

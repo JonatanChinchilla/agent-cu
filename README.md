@@ -48,7 +48,7 @@ malformed call. Start every session with `cu doctor`.
 | capability | primitive | why |
 |---|---|---|
 | windows, focus | `hyprctl clients -j`, `hyprctl repl` | the compositor is the only witness on Wayland; `hyprctl dispatch <verb>` is broken on this build, so focus goes through `hl.dispatch(hl.dsp.focus(...))` in the Lua REPL |
-| screenshots | `grim` | output is multiplied by the monitor scale, so `Shot.to_desktop()` inverts it |
+| screenshots | `grim` | output is multiplied by the monitor scale, so `Shot.to_desktop()` inverts it; a window is clamped to its monitor first |
 | pointer | `/dev/uinput` via `python-evdev` | absolute positioning is impossible, so it is closed-loop: move, read `hyprctl cursorpos`, repeat |
 | keyboard | `wtype` | uinput key events are dropped by the focused clients here; `wtype` is the path that lands |
 | tree | AT-SPI (`python-gobject`) | GTK publishes a tree; Electron, Qt and terminals do not — "degraded", not "broken" |
@@ -73,13 +73,14 @@ scripts/            install.sh, install-plugin.sh
 ```bash
 uv run --with pytest --python 3.13 python -m pytest                # 48 unit tests, no desktop
 CU_INTEGRATION=1 uv run --with evdev --with PyGObject --with pytest --python 3.13 \
-  python -m pytest -m integration                                  # 7 tests, real desktop
+  python -m pytest -m integration                                  # real desktop, incl. a GTK probe
 ```
 
 Unit tests run against fakes that encode the traps the real desktop showed: a non-linear
-pointer gain that defeats a one-shot move, a monitor at scale 1.6, a window that is
-unmapped. Integration tests only run with `CU_INTEGRATION=1` because they move focus and
-the cursor on the real machine.
+pointer gain that defeats a one-shot move, a monitor at scale 1.6 (and a second at 1.0), a
+window that is unmapped, one that hangs off an edge. Integration tests only run with
+`CU_INTEGRATION=1` because they move focus and the cursor on the real machine; the ones
+that need a second monitor skip themselves on this one-monitor workstation.
 
 ## License
 

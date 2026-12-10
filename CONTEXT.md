@@ -47,11 +47,30 @@ A rectangle in Hyprland *logical* layout coordinates: `x,y wxh`. This is the
 coordinate space of `hyprctl clients`, `hyprctl cursorpos`, and `grim -g`. It is **not**
 the pixel space of a Shot unless the monitor scale is 1.
 
+### Monitor
+One output: a `name`, an `id` (the `window.monitor` field), its logical `geometry` and
+its `scale`. `hyprctl monitors -j` reports `width`/`height` in **device pixels**; the
+domain value is the logical size, i.e. the device size divided by the scale (ADR 0006).
+On this workstation DP-1 is 3840x2160 physical at scale 1.6, so its logical rectangle is
+2400x1350 — which is exactly where `cursorpos` stops.
+
+### Desktop
+The monitor layout as one value: `tuple[Monitor, ...]`. It is the **single authority** on
+scale and monitor rectangles. `Desktop.scale_for(window)` returns the scale of the monitor
+owning that window, else the focused monitor's; `Desktop.region_for(window)` gives the
+rectangle a capture is clamped to; `Desktop.bounding_box()` spans every monitor. Nothing
+downstream re-derives a scale from a window (ADR 0005).
+
 ### Shot
 One PNG written by `grim`. A Shot records `path`, `geometry`, `scale` and `pixels`
 (width × height of the file). Because `grim` multiplies the region by the monitor scale,
 `pixels = geometry.size × scale`; a caller mapping an image coordinate back to the
 desktop divides by `scale`. Never guess the scale: read it from `monitors -j`.
+
+A window is **clamped to its monitor** before grim sees it, so a window that hangs off an
+edge is captured up to the edge. A window with no area (minimised, not laid out) or one
+entirely outside every output raises a `UsageError` naming the window and its geometry —
+never an empty image reported as success.
 
 ### Tree
 The AT-SPI accessibility tree of one application, as a list of **Element**s. Only GTK

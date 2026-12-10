@@ -19,7 +19,7 @@ no server, no root. It composes the primitives that already work on this machine
 |---|---|---|
 | window truth | `hyprctl clients -j` | class, title, pid, geometry, workspace |
 | focus | `hyprctl repl` + `hl.dispatch(hl.dsp.focus(...))` | `hyprctl dispatch <verb>` is broken on this build |
-| screenshot | `grim` | output is multiplied by the monitor scale (1.6 here) |
+| screenshot | `grim` | output is multiplied by the monitor scale (1.6 here); windows are clamped to their monitor |
 | pointer | `/dev/uinput` via `python-evdev` | closed-loop absolute positioning; the user has write ACL, no root |
 | keyboard | `wtype` | types into the focused window only |
 | tree | AT-SPI (`python-gobject`) | GTK-only; Electron/Qt/terminals publish nothing |
@@ -84,6 +84,12 @@ desktop_y = geometry.y + pixel_y / scale
 
 `--json` gives you those fields directly, and `agentcu.model.Shot.to_desktop(px, py)` does
 the arithmetic in Python.
+
+**Geometry is logical.** A monitor's `hyprctl monitors -j` `width`/`height` are device
+pixels; `cu` divides by the scale, so on this 4K panel at 1.6 the desktop is 2400x1350, not
+3840x2160: `cu shot` with no arguments reports `geometry 0,0 2400x1350 pixels 3840x2160`.
+A window hanging off an edge is clamped to its monitor; a minimised window (zero area) or
+one pushed entirely off every output fails with the window address in the message.
 
 ## Clicking
 
