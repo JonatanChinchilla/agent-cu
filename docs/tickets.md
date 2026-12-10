@@ -1,6 +1,6 @@
 # Tickets — `agent-cu`
 
-**All of T1..T9 implemented on 2026-12-10**; unit suite 73 green and 7 gated integration tests green on this desktop after Codex QA. The QA report and the author's point-by-point response are in `docs/qa/codex-report.md`; the still-open verification gaps are GitHub issues #1–#4.
+**All of T1..T9 implemented on 2026-12-10**; unit suite 102 green and 14 gated integration tests green on this desktop after Codex QA. The QA report and the author's point-by-point response are in `docs/qa/codex-report.md`. The four verification gaps it left open (GitHub issues #1–#4) were then closed as well — see the second QA pass section at the bottom.
 
 Tracer-bullet slices. Each is demoable on its own and sized for one context window.
 `Blocked by` names only tickets that genuinely gate it.
