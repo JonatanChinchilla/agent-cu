@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-cu"
+version = "0.1.0"
+description = "Computer-use driver for this Hyprland desktop: windows, shots, pointer, keyboard, trees, OCR."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Jonatan Chinchilla" }]
+keywords = ["computer-use", "hyprland", "wayland", "agent", "automation"]
+
+[project.scripts]
+cu = "agentcu.cli:main"
+
+[project.optional-dependencies]
+pointer = ["evdev>=1.6"]
+tree = ["PyGObject>=3.46"]
+test = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "integration: touches the real desktop; needs CU_INTEGRATION=1",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

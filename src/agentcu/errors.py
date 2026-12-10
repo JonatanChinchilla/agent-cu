@@ -1,0 +1,55 @@
+"""Errors the driver raises, each naming the capability that failed."""
+
+from __future__ import annotations
+
+
+class CuError(Exception):
+    """Base class. `capability` names the row of `cu doctor` that explains it."""
+
+    exit_code = 1
+
+    def __init__(self, message: str, *, capability: str | None = None) -> None:
+        super().__init__(message)
+        self.capability = capability
+
+
+class UsageError(CuError):
+    """The caller asked for something the interface does not do."""
+
+    exit_code = 2
+
+
+class MissingCapability(CuError):
+    """The desktop cannot do this here; run `cu doctor` for the evidence."""
+
+
+class WindowNotFound(CuError):
+    """No window matched the query."""
+
+    def __init__(self, query: str) -> None:
+        super().__init__(f"no window matches {query!r}", capability="windows")
+
+
+class AmbiguousQuery(CuError):
+    """More than one window matched at the winning precedence level."""
+
+    def __init__(self, query: str, candidates: list) -> None:
+        self.candidates = candidates
+        listing = "\n".join(
+            f"  address:{w.address}  class:{w.class_}  title:{w.title}" for w in candidates
+        )
+        super().__init__(
+            f"{query!r} matches {len(candidates)} windows; address one of them:\n{listing}",
+            capability="windows",
+        )
+
+
+class PointerError(CuError):
+    """The cursor did not converge on the target within the attempt budget."""
+
+    def __init__(self, target: tuple[float, float], reached: tuple[float, float]) -> None:
+        super().__init__(
+            f"cursor stuck at {reached[0]:.0f},{reached[1]:.0f} while moving to "
+            f"{target[0]:.0f},{target[1]:.0f}; input may be grabbed by the focused window",
+            capability="pointer",
+        )

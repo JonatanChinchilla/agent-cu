@@ -1,0 +1,199 @@
+"""Shared fakes: a whole desktop behind the ports, so the suite never touches the real one."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from agentcu.model import Element, Geometry, Monitor, Window  # noqa: E402
+from agentcu.session import Session  # noqa: E402
+from tests.fixtures import hyprland  # noqa: E402
+
+
+def load_windows() -> list[Window]:
+    import json
+
+    return [Window.from_hypr(entry) for entry in json.loads(hyprland.CLIENTS_JSON)]
+
+
+class FakeHypr:
+    """A `Windows` + `Monitors` + cursor-position adapter with the real precedence rules."""
+
+    def __init__(self, windows: list[Window] | None = None, cursor: tuple[int, int] = (669, 409)):
+        self._windows = windows if windows is not None else load_windows()
+        self._cursor = cursor
+        self._active_address = "0x556e2e8b65e0"
+        self.focus_calls: list[str] = []
+        self.repl_scripts: list[str] = []
+
+    def clients(self):
+        return [w for w in self._windows if w.mapped]
+
+    def active(self):
+        for window in self._windows:
+            if window.address == self._active_address:
+                return window
+        return None
+
+    def focus(self, window: Window) -> None:
+        self.focus_calls.append(window.address)
+        self.repl_scripts.append(
+            f'hl.dispatch(hl.dsp.focus({{window = "address:{window.address}"}}))'
+        )
+        self._active_address = window.address
+
+    def monitors(self):
+        return [
+            Monitor(name="DP-1", id=1, geometry=Geometry(0, 0, 3840, 2160), scale=1.6, focused=True)
+        ]
+
+    def scale_for(self, window=None):
+        return 1.6
+
+    def desktop_geometry(self):
+        return (0, 0, 3840, 2160)
+
+    def cursor(self):
+        return self._cursor
+
+    def set_cursor(self, x, y):
+        self._cursor = (x, y)
+
+    def available(self):
+        return True, "fake hyprctl; 3 clients, 1 monitor(s)"
+
+
+class FakeCursor:
+    """A `Cursor` whose motion gain is non-linear, so a one-shot move cannot pass."""
+
+    def __init__(self, hypr: FakeHypr, gain: float = 0.5) -> None:
+        self.hypr = hypr
+        self.gain = gain
+        self.speed = 1.0
+        self.moves: list[tuple[int, int]] = []
+        self.clicks: list[str] = []
+        self._open = False
+
+    def open(self):
+        self._open = True
+        return self
+
+    def available(self):
+        return True, "/dev/uinput writable (fake)"
+
+    def position(self):
+        return self.hypr.cursor()
+
+    def move_relative(self, dx: int, dy: int):
+        self.moves.append((dx, dy))
+        x, y = self.hypr.cursor()
+        # libinput-ish: sub-linear, plus a constant one-pixel bias.
+        self.hypr.set_cursor(x + int(dx * self.gain) + (1 if dx > 0 else -1 if dx < 0 else 0),
+                             y + int(dy * self.gain) + (1 if dy > 0 else -1 if dy < 0 else 0))
+
+    def click(self, button: str = "left"):
+        self.clicks.append(button)
+
+
+class FakeScreen:
+    def __init__(self, scale: float = 1.6) -> None:
+        self.scale = scale
+        self.calls: list[tuple[str, Path, float | None]] = []
+
+    def available(self):
+        return True, "grim present (fake)"
+
+    def capture(self, geometry: Geometry, out: Path, scale: float | None = None):
+        effective = scale if scale is not None else self.scale
+        self.calls.append((geometry.as_grim(), out, scale))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 25)
+        return (round(geometry.width * effective), round(geometry.height * effective))
+
+
+class FakeKeyboard:
+    def __init__(self) -> None:
+        self.typed: list[str] = []
+        self.pressed: list[str] = []
+        self.chords: list[tuple[tuple[str, ...], str]] = []
+
+    def available(self):
+        return True, "wtype present (fake)"
+
+    def type_text(self, text: str):
+        self.typed.append(text)
+
+    def press(self, key: str):
+        self.pressed.append(key)
+
+    def chord(self, modifiers, key: str):
+        self.chords.append((tuple(modifiers), key))
+
+
+class FakeTree:
+    def __init__(self) -> None:
+        self.invocations: list[tuple[str, str, str | None]] = []
+        self.texts: list[tuple[str, str, str]] = []
+
+    def available(self):
+        return True, "session bus ok; 2 application(s); GTK only"
+
+    def elements(self, window: Window, depth: int = 6):
+        return [
+            Element(path="0", role="frame", name=window.title, children=1, geometry=window.geometry),
+            Element(path="0/0", role="push button", name="OK", actions=("click",), children=0),
+            Element(path="0/1", role="entry", name="", editable=True, children=0),
+        ]
+
+    def invoke(self, window: Window, path: str, action: str | None = None):
+        self.invocations.append((window.address, path, action))
+
+    def set_text(self, window: Window, path: str, text: str):
+        self.texts.append((window.address, path, text))
+
+
+class FakeReader:
+    def __init__(self, text: str = "Sleeping (Lofi)\nPlay") -> None:
+        self._text = text
+
+    def available(self):
+        return True, "tesseract present (fake)"
+
+    def text(self, image: Path):
+        return self._text
+
+    def words(self, image: Path):
+        return [{"text": "Play", "confidence": 97.0, "x": 10, "y": 20, "width": 40, "height": 14}]
+
+
+@pytest.fixture
+def desktop():
+    """A Session over fakes, plus the fakes themselves for assertions."""
+    hypr = FakeHypr()
+    cursor = FakeCursor(hypr)
+    screen = FakeScreen()
+    keyboard = FakeKeyboard()
+    tree = FakeTree()
+    reader = FakeReader()
+    session = Session(
+        hypr=hypr,
+        screen=screen,
+        keyboard=keyboard,
+        tree=tree,
+        reader=reader,
+        cursor=cursor,
+        scratch=Path("/tmp/agent-cu-tests"),
+    )
+    return {
+        "session": session,
+        "hypr": hypr,
+        "cursor": cursor,
+        "screen": screen,
+        "keyboard": keyboard,
+        "tree": tree,
+        "reader": reader,
+    }
