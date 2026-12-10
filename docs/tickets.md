@@ -62,3 +62,9 @@ Tracer-bullet slices. Each is demoable on its own and sized for one context wind
 - **Delivers**: Codex runs a black-box QA pass on a fresh worktree-free clone, reports
   findings to `docs/qa/codex-report.md`, and every actionable finding gets fixed with a
   regression test. Demo: QA report with no open blockers.
+## Second QA pass (Codex, 2026-12-10)
+
+`docs/qa/codex-report.md` carries a second section reviewing the commits that closed
+#1–#4. Its one substantive test hazard — the edge tests borrowed an existing Chromium or
+media-player window and moved it without restoring — was fixed before the review landed:
+the tests now launch their own GTK probe and restore its geometry, or skip.

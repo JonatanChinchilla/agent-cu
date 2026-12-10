@@ -34,15 +34,23 @@ not accumulate `agent-cu-pointer` devices in `hyprctl devices`. One call = one o
 matter how many closed-loop steps it takes. Verified live: six device names before and
 after `cu move`, zero `agent-cu` devices left after three calls.
 
-**Concurrent calls are serialised.** A process-wide reentrant lock (`Session._POINTER_LOCK`)
-wraps `click_at` and `move_to`, so a caller that backgrounds one `cu` process and starts
-another cannot have two closed loops nudging the cursor against each other — the second
-waits for the first. The lock is reentrant because `click_at` calls `move_to` on the same
-pointer. This is a choice, not an accident: the alternative (refusing the second call) would
-make `cu` unusable from a script that fires clicks in a loop, and undefined behaviour was
-never on the table.
+**Concurrent calls are serialised — across processes too.** A process-wide reentrant lock
+(`Session._POINTER_LOCK`) alone would only serialise threads inside one interpreter, so it
+is wrapped around a real `flock(2)` on `<scratch>/pointer.lock` (`agentcu.locking.pointer_lock`).
+Two `cu` processes now take the pointer in turn: the `flock` is held for one whole closed
+loop, so a second process waits (up to 30 s) instead of reading a cursor its rival is
+moving. If the lock cannot be taken in time the call still proceeds — refusing to click
+because another process is busy would be worse than a degraded loop, whose tolerance and
+budget already handle a contended cursor. The `RLock` makes the same-thing-twice case
+(threads sharing one `Session`) reentrant; `flock` alone is *not* reentrant, because it is
+held per open file description.
 
 **Failure text.** `PointerError` carries `target` and `reached` as fields in addition to the
 message, so a caller can decide whether to retry, widen the tolerance, or report where the
 pointer is stuck. `cu click --json` prints the same `cu: cursor stuck at ... ` line on
 stderr with exit 1, never a traceback.
+
+**Targets that cannot be reached are refused, not chased.** A point outside the monitor
+bounding box raises `UsageError` (`Session._check_reachable`) before the loop starts. The
+loop cannot land on it, so the alternative is a full attempt budget spent and a
+`PointerError` about a stuck cursor — misleading, because nothing is grabbing the pointer.

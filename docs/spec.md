@@ -98,8 +98,10 @@ Omarchy bar plugin shows the driver's health at a glance.
   monitor owning it before `grim` sees it; a zero-area window or one off every output
   raises a `UsageError` naming it.
 - **Pointer lifetime**: the `uinput` device is opened per pointer call and closed in a
-  `finally`, and pointer calls are serialised by a process-wide reentrant lock (ADR 0002,
-  amendment). `PointerError` carries `target` and `reached` as fields.
+  `finally`; pointer calls are serialised by a reentrant thread lock wrapped around a
+  cross-process `flock` on `<scratch>/pointer.lock` (ADR 0002, amendment).
+  `PointerError` carries `target` and `reached` as fields, and a target outside the monitor
+  bounding box is refused up front instead of consuming the budget.
 - **Focus**: `hl.dispatch(hl.dsp.focus({window = "address:0x..."}))` through `hyprctl repl`,
   because `hyprctl dispatch focuswindow` is broken on Hyprland 0.57.2. The REPL also
   accepts `hl.dsp.event("focuswindow address:...")` but that prints a Dispatcher and does
