@@ -23,6 +23,13 @@ class MissingCapability(CuError):
     """The desktop cannot do this here; run `cu doctor` for the evidence."""
 
 
+class StaleTarget(CuError):
+    """A point derived from an earlier Shot no longer describes the same place."""
+
+    def __init__(self, message: str, *, capability: str = "pointer") -> None:
+        super().__init__(message, capability=capability)
+
+
 class WindowNotFound(CuError):
     """No window matched the query."""
 
@@ -51,12 +58,21 @@ class PointerError(CuError):
     without re-parsing the message.
     """
 
-    def __init__(self, target: tuple[float, float], reached: tuple[float, float]) -> None:
+    def __init__(
+        self,
+        target: tuple[float, float],
+        reached: tuple[float, float],
+        *,
+        attempts: int | None = None,
+    ) -> None:
         self.target = target
         self.reached = reached
+        self.attempts = attempts
+        spent = f" after {attempts} attempts" if attempts is not None else ""
         super().__init__(
             f"cursor stuck at {reached[0]:.0f},{reached[1]:.0f} while moving to "
-            f"{target[0]:.0f},{target[1]:.0f}; input may be grabbed by the focused window",
+            f"{target[0]:.0f},{target[1]:.0f}{spent}; input may be grabbed by the focused "
+            "window",
             capability="pointer",
         )
 

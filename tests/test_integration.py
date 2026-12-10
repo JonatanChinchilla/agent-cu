@@ -122,7 +122,15 @@ def test_doctor_reports_scale_for_every_monitor(session):
 def test_a_window_on_the_right_edge_can_be_captured(session):
     """A window hanging off the right/bottom edge is clamped into renderable space (#2)."""
     with _probe_window(session) as window:
-        session.hypr.move_window(window, 2000, 1000)  # overhangs on this 2400x1350 desktop
+        # Aim past the bottom-right corner of the window's own monitor, so the window
+        # overhangs on any resolution — the old hardcoded 2000,1000 only overhung this
+        # workstation's 2400x1350 (laptop audit, finding 6).
+        monitor = session.hypr.desktop().owner(window)
+        assert monitor is not None
+        session.hypr.move_window(
+            window, monitor.geometry.x + monitor.geometry.width - 200,
+            monitor.geometry.y + monitor.geometry.height - 200,
+        )
         shot = session.shot(window=window.address, out=Path("/tmp/agent-cu/it-edge.png"))
         assert shot.geometry.x >= 0 and shot.geometry.y >= 0
         right = max((m.geometry.x + m.geometry.width) for m in session.hypr.monitors())
@@ -154,11 +162,87 @@ def test_move_to_an_impossible_point_is_refused_before_the_loop():
     """
     from agentcu.errors import UsageError
 
-    right = max((m.geometry.x + m.geometry.width) for m in Hyprland().monitors())
+    monitors = list(Hyprland().monitors())
+    right = max(m.geometry.x + m.geometry.width for m in monitors)
     with pytest.raises(UsageError) as caught:
         Session.local(scratch=Path("/tmp/agent-cu")).move(right + 500, 100)
+    message = str(caught.value)
+    assert "outside" in message and "the pointer cannot reach it" in message
+    # every output is named, so the message describes whatever layout is attached
+    for monitor in monitors:
+        assert monitor.geometry.as_grim() in message
+
+
+@requires_desktop
+def test_a_point_in_a_hole_between_outputs_is_refused(session):
+    """An L-shaped layout has points inside its bounding box that no pointer can reach."""
+    from agentcu.errors import UsageError
+
+    holes = session.hypr.desktop().holes()
+    if not holes:
+        pytest.skip("the attached outputs tile their bounding box; no hole to aim at")
+    hole = max(holes, key=lambda h: h.width * h.height)
+    with pytest.raises(UsageError) as caught:
+        session.move(hole.x + hole.width // 2, hole.y + hole.height // 2)
     assert "outside the desktop" in str(caught.value)
-    assert "0,0" in str(caught.value)  # the desktop rectangle is in the message
+
+
+@requires_desktop
+def test_the_pointer_reaches_the_far_corner_of_this_desktop(session):
+    """The budget is derived from the distance, not a fixed 40 steps (laptop audit #1)."""
+    box = session.hypr.desktop().bounding_box()
+    monitor = session.hypr.desktop().monitor_at(box.x, box.y)
+    assert monitor is not None
+    corner_x = monitor.geometry.x + monitor.geometry.width - 1
+    corner_y = monitor.geometry.y + monitor.geometry.height - 1
+    landed = session.move(corner_x, corner_y)
+    assert abs(landed[0] - corner_x) <= 3
+    assert abs(landed[1] - corner_y) <= 3
+
+
+@requires_desktop
+def test_a_shot_sidecar_makes_a_later_pixel_click_possible(session):
+    """`cu shot` records its geometry, so a pixel can be re-resolved and clicked (#4)."""
+    with _probe_window(session) as window:
+        out = Path("/tmp/agent-cu/it-sidecar.png")
+        shot = session.shot(window=window.address, out=out)
+        assert out.with_suffix(".png.json").exists()
+        # a point near the middle of the TextView is below the entry, so it does not steal
+        # focus from anything: only the geometry round trip is under test here.
+        pixel = (shot.pixels[0] // 2, shot.pixels[1] - 40)
+        resolved = session.resolve_point(shot=out, window=window.address, pixel=pixel)
+        assert window.geometry.contains(resolved.x, resolved.y)
+        landed = session.click_point(resolved.x, resolved.y)
+        assert abs(landed[0] - resolved.x) <= 3
+
+
+@requires_desktop
+def test_a_pixel_from_a_moved_window_is_refused_as_stale(session):
+    from agentcu.errors import StaleTarget
+
+    with _probe_window(session) as window:
+        out = Path("/tmp/agent-cu/it-stale.png")
+        session.shot(window=window.address, out=out)
+        monitor = session.hypr.desktop().owner(window)
+        assert monitor is not None
+        session.hypr.move_window(window, monitor.geometry.x + 40, monitor.geometry.y + 40)
+        moved = session.find(f"address:{window.address}")
+        if moved.geometry == window.geometry:
+            pytest.skip("the probe refused to move; cannot prove staleness")
+        with pytest.raises(StaleTarget) as caught:
+            session.resolve_point(shot=out, window=moved.address, pixel=(10, 10))
+        assert "cu shot" in str(caught.value)
+
+
+@requires_desktop
+def test_read_upscales_small_text(session):
+    """`--upscale 2` captures double density and says so in its result (#5)."""
+    window = session.active() or session.windows()[0]
+    plain = session.read(window=window.address)
+    sharp = session.read(window=window.address, upscale=2.0)
+    assert "upscale" not in plain
+    assert sharp["upscale"] == 2.0
+    assert isinstance(sharp["text"], str)
 
 
 @requires_desktop

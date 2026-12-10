@@ -86,10 +86,17 @@ desktop_y = geometry.y + pixel_y / scale
 the arithmetic in Python.
 
 **Geometry is logical.** A monitor's `hyprctl monitors -j` `width`/`height` are device
-pixels; `cu` divides by the scale, so on this 4K panel at 1.6 the desktop is 2400x1350, not
-3840x2160: `cu shot` with no arguments reports `geometry 0,0 2400x1350 pixels 3840x2160`.
-A window hanging off an edge is clamped to its monitor; a minimised window (zero area) or
-one pushed entirely off every output fails with the window address in the message.
+pixels; `cu` swaps them for a 90°/270° `transform`, then divides by the scale. On this 4K
+panel at 1.6 the desktop is 2400x1350, not 3840x2160: `cu shot` with no arguments reports
+`geometry 0,0 2400x1350 pixels 3840x2160`. A window hanging off an edge is clamped to its
+monitor; a minimised window (zero area) or one pushed entirely off every output fails with
+the window address in the message.
+
+**Any resolution, any layout.** The pointer budget grows with the distance, so a 4K panel
+at scale 1.0 or a dual-4K desk is reachable. A point inside a hole of an L-shaped layout
+(inside the bounding box, on no output) is refused before the loop instead of being
+reported as a grabbed input. Ignore the old "grabbed input" reading when the message says
+`outside` — that is a bad coordinate, not a busy window.
 
 ## Clicking
 
@@ -100,7 +107,17 @@ cu click herdr-app --at 900,700 --absolute   # a desktop coordinate, no window o
 cu click herdr-app --button right
 cu click herdr-app --no-focus            # do not focus first
 cu click herdr-app --element 0/1/2       # invoke an element's action (see `cu tree`)
+
+# a pixel you saw in an earlier screenshot: re-resolved, refused if it went stale
+cu shot -w herdr-app -o /tmp/w.png --json
+cu click herdr-app --shot /tmp/w.png --pixel 160,96
+cu click herdr-app --point 412,347       # a desktop point, checked against the window
 ```
+
+`cu shot` writes `/tmp/w.png.json` with the geometry it captured (skip it with
+`--no-sidecar`). If the window moved, shrank or changed monitor in between, `--pixel` fails
+with a stale-target error naming the old and new rectangles instead of clicking the wrong
+spot. Never hardcode a pixel from a shot you did not just retake.
 
 A point click is closed-loop: `cu` wakes the pointer with a uinput device, nudges it
 proportionally, reads `hyprctl cursorpos`, and repeats until it lands within 2 px or gives
@@ -136,6 +153,7 @@ cu tree -w herdr-app            # AT-SPI: roles, names, element paths
 cu tree -w herdr-app --json
 cu read -w herdr-app            # screenshot + OCR into plain text
 cu read -w herdr-app --boxes    # OCR with per-word pixel boxes
+cu read -w herdr-app --upscale 2 # capture at 2x density first: small text reads better
 cu read                         # the focused window
 ```
 

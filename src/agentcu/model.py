@@ -68,6 +68,30 @@ class Geometry:
         return {"x": self.x, "y": self.y, "width": self.width, "height": self.height}
 
 
+def logical_size(physical_width: int, physical_height: int, scale: float, transform: int = 0) -> tuple[int, int]:
+    """Physical pixels to the logical size Hyprland lays out, honouring rotation.
+
+    `hyprctl monitors -j` reports `width`/`height` in DEVICE pixels and `scale`, while
+    every other coordinate the driver touches (window `at`/`size`, `cursorpos`, the
+    workspace layout, `grim -g`) is in LOGICAL pixels. Hyprland divides the *transformed*
+    size by the scale (`src/output/Monitor.cpp`):
+
+        xfmd  = m_transform % 2 == 1 ? {pixelSize.y, pixelSize.x} : pixelSize
+        m_size = (xfmd / m_scale).round()
+
+    so a 90/270-degree rotation swaps width and height. Ignoring `transform` gave a turned
+    panel the landscape size of its own portrait: a 3840x2160 monitor at transform 1 and
+    scale 1.6 is 1350x2400 logical, not 2400x1350, and every capture and click on it would
+    be wrong. See ADR 0006.
+    """
+    width, height = physical_width, physical_height
+    if int(transform) % 2 == 1:
+        width, height = height, width
+    if not scale or scale <= 0:
+        return (width, height)
+    return (round(width / scale), round(height / scale))
+
+
 @dataclass(frozen=True)
 class Monitor:
     name: str
@@ -75,29 +99,23 @@ class Monitor:
     geometry: Geometry
     scale: float
     focused: bool = False
+    #: 0..7, Hyprland's `transform`; odd values are the 90/270-degree rotations.
+    transform: int = 0
 
     @classmethod
     def from_hypr(cls, data: dict[str, Any]) -> "Monitor":
-        # `hyprctl monitors -j` reports `width`/`height` in DEVICE pixels; every other
-        # coordinate the driver touches (window `at`/`size`, `cursorpos`, workspace layout)
-        # is in LOGICAL layout pixels. The logical size is the physical size divided by the
-        # scale, which is what `grim -g` and the pointer loop both expect. Verified live on
-        # this machine: DP-1 is 3840x2160 physical at scale 1.6, and the pointer clamps at
-        # 2399x1350 — the logical desktop really is 2400x1350. See ADR 0006.
         scale = float(data.get("scale", 1.0) or 1.0)
-        physical_width = int(data.get("width", 0))
-        physical_height = int(data.get("height", 0))
+        transform = int(data.get("transform", 0) or 0)
+        width, height = logical_size(
+            int(data.get("width", 0)), int(data.get("height", 0)), scale, transform
+        )
         return cls(
             name=str(data.get("name", "")),
             id=int(data.get("id", 0)),
-            geometry=Geometry(
-                int(data.get("x", 0)),
-                int(data.get("y", 0)),
-                round(physical_width / scale) if scale else physical_width,
-                round(physical_height / scale) if scale else physical_height,
-            ),
+            geometry=Geometry(int(data.get("x", 0)), int(data.get("y", 0)), width, height),
             scale=scale,
             focused=bool(data.get("focused", False)),
+            transform=transform,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -106,6 +124,7 @@ class Monitor:
             "id": self.id,
             "geometry": self.geometry.to_dict(),
             "scale": self.scale,
+            "transform": self.transform,
             "focused": self.focused,
         }
 
@@ -179,6 +198,35 @@ class Window:
 
 
 @dataclass(frozen=True)
+class ResolvedPoint:
+    """A desktop point an agent derived from a Shot, checked against the layout now.
+
+    `cu shot` hands back pixel coordinates; `Shot.to_desktop` maps them, but between the
+    capture and the click the window may have moved, the monitor may have changed scale,
+    or the desktop may have been rearranged. Re-resolving the point against the *current*
+    window and monitor turns that silence into a named failure ("stale").
+    """
+
+    x: int
+    y: int
+    window: str
+    monitor: str
+    geometry: Geometry
+    #: pixels, logical points, or a window-relative point (`at`)
+    source: str = "pixels"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "x": self.x,
+            "y": self.y,
+            "window": self.window,
+            "monitor": self.monitor,
+            "geometry": self.geometry.to_dict(),
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True)
 class Shot:
     """One PNG from `grim`, with the scale needed to go back to layout space."""
 
@@ -240,6 +288,57 @@ class Desktop:
     def scale_for(self, window: Window | None = None) -> float:
         monitor = self.owner(window)
         return monitor.scale if monitor is not None else 1.0
+
+    def monitor_at(self, x: float, y: float) -> "Monitor | None":
+        """The output actually under a layout point, or None for a hole in the layout."""
+        for monitor in self.monitors:
+            if monitor.geometry.contains(x, y):
+                return monitor
+        return None
+
+    def on_an_output(self, x: float, y: float) -> bool:
+        """Is this point on a real output — not merely inside the bounding box?
+
+        L-shaped and stacked layouts leave dead space inside their bounding box (a laptop
+        under a tall external, two offset outputs). A point there is on no output at all,
+        so no amount of pointer travel reaches it: the closed loop would burn its whole
+        budget and then report a stuck cursor, blaming a window that grabs nothing. This
+        is the test the pointer uses instead, see ADR 0007.
+        """
+        return self.monitor_at(x, y) is not None
+
+    def holes(self) -> "list[Geometry]":
+        """The parts of the bounding box that are not covered by any output."""
+        box = self.bounding_box()
+        covered = [m.geometry for m in self.monitors]
+        holes: list[Geometry] = []
+        # Subtracting a union of rectangles is easiest in strips: walk the rows where the
+        # set of covering outputs changes and report the gaps in each strip.
+        edges = sorted({box.y, box.y + box.height} | {
+            max(box.y, min(box.y + box.height, r.y))
+            for r in covered
+        } | {
+            max(box.y, min(box.y + box.height, r.y + r.height))
+            for r in covered
+        })
+        for top, bottom in zip(edges, edges[1:]):
+            if bottom <= top:
+                continue
+            spans = sorted(
+                (max(box.x, r.x), min(box.x + box.width, r.x + r.width))
+                for r in covered
+                if r.y <= top and r.y + r.height >= bottom
+            )
+            cursor = box.x
+            for left, right in spans:
+                if right <= left:
+                    continue
+                if left > cursor:
+                    holes.append(Geometry(cursor, top, left - cursor, bottom - top))
+                cursor = max(cursor, right)
+            if cursor < box.x + box.width:
+                holes.append(Geometry(cursor, top, box.x + box.width - cursor, bottom - top))
+        return holes
 
     def region_for(self, window: Window | None) -> Geometry | None:
         """The rectangle of the monitor showing `window`, or None when unknown."""
@@ -304,10 +403,17 @@ class Doctor:
     DEGRADED = "degraded"
     MISSING = "missing"
 
-    def add(self, capability: str, state: str, evidence: str, fix: str = "") -> None:
-        self.rows.append(
-            {"capability": capability, "state": state, "evidence": evidence, "fix": fix}
-        )
+    def add(
+        self,
+        capability: str,
+        state: str,
+        evidence: str,
+        fix: str = "",
+        **details: Any,
+    ) -> None:
+        row = {"capability": capability, "state": state, "evidence": evidence, "fix": fix}
+        row.update(details)
+        self.rows.append(row)
 
     @property
     def healthy(self) -> bool:
@@ -320,7 +426,7 @@ class Doctor:
         lines = []
         marks = {self.OK: "ok  ", self.DEGRADED: "deg ", self.MISSING: "MISS"}
         for row in self.rows:
-            line = f"{marks.get(row['state'], '?   ')} {row['capability']:<9} {row['evidence']}"
+            line = f"{marks.get(row['state'], '?   ')} {row['capability']:<13} {row['evidence']}"
             if row["state"] != self.OK and row["fix"]:
                 line += f"\n      fix: {row['fix']}"
             lines.append(line)

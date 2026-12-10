@@ -138,6 +138,12 @@ Omarchy bar plugin shows the driver's health at a glance.
   `CU_INTEGRATION=1`; they may take a real shot, list real windows, move the pointer and
   type into a GTK probe window (`tests/probes/gtk_probe.py`), which records what arrived
   through its own `changed` handlers. A test that needs a second monitor skips itself.
+- No test may assume this workstation's size: an edge test moves its own window past the
+  corner of the monitor that shows it, and a message assertion accepts whatever output
+  rectangles are attached (laptop audit, finding 6).
+- Resolution independence is pinned in `tests/test_resolution.py`: the pointer budget for
+  six desks from 1366x768 to 7680x2160, a rotated panel's logical size, the hole of an
+  L-shaped layout, a stale screenshot pixel, and an OCR upscale factor.
 
 ## Out of Scope
 

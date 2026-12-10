@@ -48,24 +48,32 @@ coordinate space of `hyprctl clients`, `hyprctl cursorpos`, and `grim -g`. It is
 the pixel space of a Shot unless the monitor scale is 1.
 
 ### Monitor
-One output: a `name`, an `id` (the `window.monitor` field), its logical `geometry` and
-its `scale`. `hyprctl monitors -j` reports `width`/`height` in **device pixels**; the
-domain value is the logical size, i.e. the device size divided by the scale (ADR 0006).
-On this workstation DP-1 is 3840x2160 physical at scale 1.6, so its logical rectangle is
-2400x1350 — which is exactly where `cursorpos` stops.
+One output: a `name`, an `id` (the `window.monitor` field), its logical `geometry`, its
+`scale` and its `transform`. `hyprctl monitors -j` reports `width`/`height` in **device
+pixels**; the domain value is the transformed device size divided by the scale (ADR 0006).
+A 90°/270° `transform` swaps width and height first: 3840x2160 at transform 1 and scale
+1.6 is 1350x2400 logical, not 2400x1350. On this workstation DP-1 is 3840x2160 physical
+at scale 1.6, transform 0, so its logical rectangle is 2400x1350 — exactly where
+`cursorpos` stops.
 
 ### Desktop
 The monitor layout as one value: `tuple[Monitor, ...]`. It is the **single authority** on
 scale and monitor rectangles. `Desktop.scale_for(window)` returns the scale of the monitor
 owning that window, else the focused monitor's; `Desktop.region_for(window)` gives the
-rectangle a capture is clamped to; `Desktop.bounding_box()` spans every monitor. Nothing
-downstream re-derives a scale from a window (ADR 0005).
+rectangle a capture is clamped to; `Desktop.bounding_box()` spans every monitor, but
+`Desktop.on_an_output(x,y)` — not the bounding box — decides whether the pointer can reach
+a point (ADR 0007). Nothing downstream re-derives a scale from a window (ADR 0005).
 
 ### Shot
 One PNG written by `grim`. A Shot records `path`, `geometry`, `scale` and `pixels`
 (width × height of the file). Because `grim` multiplies the region by the monitor scale,
 `pixels = geometry.size × scale`; a caller mapping an image coordinate back to the
 desktop divides by `scale`. Never guess the scale: read it from `monitors -j`.
+
+`cu shot` also writes `<png>.json` beside the image with the geometry it captured. A
+point from that shot is re-resolved against the live window and monitor before a click; a
+moved window or a changed scale is a `StaleTarget` error, not a silent wrong click (ADR
+0009).
 
 A window is **clamped to its monitor** before grim sees it, so a window that hangs off an
 edge is captured up to the edge. A window with no area (minimised, not laid out) or one
@@ -109,12 +117,19 @@ cu windows [--json]
 cu focus <query>
 cu shot [--window <query> | --geometry x,y wxh] [--out PATH] [--scale S] [--json]
 cu tree [--window <query>] [--depth N] [--json]
-cu click <query> [--element PATH | --at x,y] [--button left|right] [--json]
+cu click [query] [--element PATH | --at x,y | --shot PNG --pixel x,y | --point x,y]
+         [--button left|right] [--no-focus] [--json]
 cu move <x> <y> [--json]
 cu type <text> [--window <query>] [--submit] [--submit-key KEY] [--json]
 cu key <keys...> [--window <query>] [--json]
-cu read [--window <query>] [--json]
+cu read [--window <query>] [--upscale FACTOR] [--json]
 ```
+
+`cu shot` writes `<png>.json` beside every capture unless `--no-sidecar` is given. A pixel
+from that shot is re-resolved against the live layout; a window that moved or an output
+whose scale changed raises a stale-target error (`capability: pointer`) and no click is
+sent. `cu move`/`cu click` refuse a point that is inside the bounding box but on no output,
+before entering the pointer loop.
 
 Every command exits `0` on success, `2` on a usage error, and `1` on an actionable
 failure whose message names the capability that was missing.

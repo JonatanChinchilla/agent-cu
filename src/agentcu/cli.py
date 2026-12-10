@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from . import doctor as doctor_mod
@@ -52,6 +53,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--geometry", "-g", help="rectangle as 'x,y wxh'")
     p.add_argument("--out", "-o", help="output PNG path")
     p.add_argument("--scale", "-s", type=float, help="override the probed monitor scale")
+    p.add_argument(
+        "--no-sidecar", action="store_true",
+        help="skip the <png>.json that lets a later --pixel click re-resolve its point",
+    )
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("tree", help="read the accessibility tree of a window")
@@ -60,10 +65,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("click", help="click an element, a point, or a window's centre")
-    p.add_argument("query")
+    p.add_argument("query", nargs="?", help="window query (optional with --pixel/--point)")
     p.add_argument("--element", "-e", help="element path from `cu tree` (e.g. 0/1/2)")
     p.add_argument("--at", help="point inside the window as 'x,y'")
     p.add_argument("--absolute", action="store_true", help="treat --at as desktop coordinates")
+    p.add_argument(
+        "--shot", metavar="PNG",
+        help="a PNG from `cu shot`; combine with --pixel to re-resolve a point from it",
+    )
+    p.add_argument(
+        "--pixel", metavar="X,Y",
+        help="a pixel in the --shot image; refused when the window has moved since (stale)",
+    )
+    p.add_argument("--point", metavar="X,Y", help="a desktop coordinate, checked against the window")
+    p.add_argument("--scale", type=float, help="override the scale recorded for --shot")
     p.add_argument("--button", "-b", default="left", choices=["left", "right", "middle"])
     p.add_argument("--no-focus", action="store_true", help="do not focus before clicking")
     p.add_argument("--action", help="element action name (default: activate)")
@@ -90,6 +105,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("read", help="OCR a shot of a window into text")
     p.add_argument("--window", "-w", help="window query (default: active)")
     p.add_argument("--boxes", action="store_true", help="include per-word pixel boxes")
+    p.add_argument(
+        "--upscale", type=float, metavar="FACTOR",
+        help=(
+            "capture at FACTOR x the monitor density before OCR: small text on a "
+            "scale-1.0 panel reads better at 2"
+        ),
+    )
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("move", help="move the pointer to a desktop coordinate")
@@ -109,6 +131,48 @@ def _parse_point(text: str) -> tuple[float, float]:
         return (float(parts[0]), float(parts[1]))
     except ValueError as exc:
         raise UsageError(f"--at must look like '120,48', not {text!r}") from exc
+
+
+def _click_resolved(session: Session, args: argparse.Namespace) -> tuple[Any, str]:
+    """Click a point that came from an earlier shot, refusing a stale one.
+
+    `--pixel` needs its `--shot` so the platform can re-derive the desktop point from the
+    live layout; `--point` is checked against the window it claims to be in. Either way the
+    failure is `StaleTarget` with the numbers that changed, not a click in the wrong place
+    (ADR 0009).
+    """
+    if args.pixel and not args.shot:
+        raise UsageError("--pixel needs the --shot it came from")
+    if args.shot and not args.pixel:
+        raise UsageError("--shot is only useful with --pixel")
+    resolved = session.resolve_point(
+        shot=Path(args.shot) if args.shot else None,
+        window=args.query,
+        pixel=_parse_point(args.pixel) if args.pixel else None,
+        point=_parse_point(args.point) if args.point else None,
+        scale=args.scale,
+    )
+    if resolved.window == "desktop":
+        landed = session.click_point(resolved.x, resolved.y, args.button)
+        result = {
+            "mode": "point", "window": "desktop", "at": [resolved.x, resolved.y],
+            "landed": list(landed), "button": args.button, "relative": False,
+        }
+    else:
+        result = session.click(
+            resolved.window,
+            at=(resolved.x, resolved.y),
+            relative=False,
+            button=args.button,
+            focus_first=not args.no_focus,
+        )
+    result["resolved"] = resolved.to_dict()
+    if args.json:
+        return result, ""
+    return None, (
+        f"clicked {args.button} at {resolved.x},{resolved.y} "
+        f"({resolved.source} on {resolved.monitor})"
+    )
 
 
 def _session(args: argparse.Namespace) -> Session:
@@ -165,6 +229,7 @@ def _dispatch(session: Session, args: argparse.Namespace) -> tuple[Any, str]:
             geometry=args.geometry,
             out=args.out,
             scale=args.scale,
+            sidecar=not args.no_sidecar,
         )
         if args.json:
             return shot.to_dict(), ""
@@ -186,6 +251,8 @@ def _dispatch(session: Session, args: argparse.Namespace) -> tuple[Any, str]:
         return None, "\n".join(lines)
 
     if command == "click":
+        if args.shot or args.pixel or args.point:
+            return _click_resolved(session, args)
         at = _parse_point(args.at) if args.at else None
         result = session.click(
             args.query,
@@ -218,7 +285,9 @@ def _dispatch(session: Session, args: argparse.Namespace) -> tuple[Any, str]:
         return (result, "") if args.json else (None, f"pressed {' '.join(result['keys'])}")
 
     if command == "read":
-        result = session.read(window=args.window, with_boxes=args.boxes)
+        result = session.read(
+            window=args.window, with_boxes=args.boxes, upscale=args.upscale
+        )
         if args.json:
             return result, ""
         return None, result["text"]

@@ -8,7 +8,7 @@ until it lands, or fails loudly — see ADR 0002.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .errors import PointerError
 from .ports import Cursor
@@ -16,14 +16,38 @@ from .ports import Cursor
 
 @dataclass
 class Pointer:
-    """Absolute pointer built on a relative `Cursor`."""
+    """Absolute pointer built on a relative `Cursor`.
+
+    The attempt budget is derived from the distance to travel, not a fixed 40: with a
+    capped step of 100 px and a gain that may decay to 0.02, a fixed budget is a hard
+    limit on *where* the pointer can go. On a 3840x2160 logical desktop at scale 1.0 it
+    failed 1100 px short of the far corner and blamed a grabbed input that did not exist
+    (ADR 0008).
+    """
 
     cursor: Cursor
     tolerance: float = 2.0
-    max_attempts: int = 40
+    #: None derives the budget from the distance; a number pins it (tests do this).
+    max_attempts: int | None = None
     step_cap: float = 100.0
     gain: float = 0.6
     min_gain: float = 0.02
+    attempts: int = field(default=0, init=False)
+
+    def budget_for(self, distance: float) -> int:
+        """Attempts enough to cross `distance` after gain decay, plus recovery room.
+
+        The loop halves the gain whenever a step does not improve the distance, down to
+        `min_gain`, so the worst useful step is `step_cap * min_gain`. Budgeting for that
+        worst case grows the allowance on big desktops without slowing small ones: the
+        loop still exits as soon as it lands. 40 stays as the floor so a short move keeps
+        room to recover from an overshoot.
+        """
+        if self.max_attempts is not None:
+            return self.max_attempts
+        minimum_step = max(self.step_cap * self.min_gain, self.min_gain)
+        crossing = max(0.0, distance - self.tolerance) / minimum_step
+        return max(40, int(crossing) + 10)
 
     def position(self) -> tuple[int, int]:
         return self.cursor.position()
@@ -34,8 +58,11 @@ class Pointer:
         reached = self.cursor.position()
         gain = self.gain
         previous = math.hypot(target_x - reached[0], target_y - reached[1])
+        budget = self.budget_for(previous)
+        self.attempts = 0
 
-        for _ in range(self.max_attempts):
+        for _ in range(budget):
+            self.attempts += 1
             dx = target_x - reached[0]
             dy = target_y - reached[1]
             distance = math.hypot(dx, dy)
@@ -54,7 +81,7 @@ class Pointer:
 
         if math.hypot(target_x - reached[0], target_y - reached[1]) <= self.tolerance:
             return reached
-        raise PointerError((target_x, target_y), reached)
+        raise PointerError((target_x, target_y), reached, attempts=budget)
 
     def _step(self, dx: float, dy: float, gain: float) -> tuple[int, int]:
         """One clamped, proportional relative step, never smaller than 1 px."""
