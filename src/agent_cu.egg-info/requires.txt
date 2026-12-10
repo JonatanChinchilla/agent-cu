@@ -1,9 +1,0 @@
-
-[pointer]
-evdev>=1.6
-
-[test]
-pytest>=8
-
-[tree]
-PyGObject>=3.46
