@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 from .errors import MissingCapability, UsageError
+from .locking import pointer_lock
 from .model import Element, Geometry, Shot, Window
 from .pointer import Pointer
 from .query import Query
@@ -17,10 +19,11 @@ from .query import Query
 class Session:
     """The driver. Holds adapters; never decides *what* to click, only executes."""
 
-    #: Pointer calls are serialised process-wide (ADR 0002, "Concurrent clicks"): one
-    #: uinput device and one closed loop at a time, so a second `cu click` cannot nudge
-    #: the cursor while the first is still converging. Reentrant, because `click` calls
-    #: `move_to` on the same pointer.
+    #: The pointer is a machine-wide resource with one relative-motion device, so its
+    #: critical section is protected twice: an in-process RLock (threads sharing this
+    #: Session) inside a cross-process `flock` (separate `cu` processes). A thread lock
+    #: alone cannot serialise processes, and a rival closed loop reads `cursorpos` as its
+    #: own feedback — it looks exactly like a stuck cursor. See ADR 0002.
     _POINTER_LOCK = threading.RLock()
 
     def __init__(
@@ -209,7 +212,8 @@ class Session:
         if focus_first:
             self.hypr.focus(window)
 
-        with Session._POINTER_LOCK:
+        self._check_reachable(x, y)
+        with self._pointer_section():
             pointer = self._pointer_for()
             try:
                 landed = pointer.click_at(x, y, button)
@@ -226,11 +230,33 @@ class Session:
         }
 
     def move(self, x: float, y: float) -> tuple[int, int]:
-        with Session._POINTER_LOCK:
+        self._check_reachable(x, y)
+        with self._pointer_section():
             try:
                 return self._pointer_for().move_to(x, y)
             finally:
                 self.close_pointer()
+
+    @contextlib.contextmanager
+    def _pointer_section(self) -> Iterator[bool]:
+        """Serialise one pointer call against threads here and other `cu` processes."""
+        with Session._POINTER_LOCK:
+            with pointer_lock(self.scratch / "pointer.lock") as held:
+                yield held
+
+    def _check_reachable(self, x: float, y: float) -> None:
+        """Reject a target no amount of stepping can reach, before burning the budget.
+
+        A point outside the monitor layout cannot be landed on: the loop would spend every
+        attempt and then report a stuck cursor, which sends the caller looking for a
+        grabbed window that does not exist. Fail immediately and say where the desktop is.
+        """
+        box = self.hypr.desktop().bounding_box()
+        if not box.contains(x, y):
+            raise UsageError(
+                f"{x:g},{y:g} is outside the desktop ({box.as_grim()}); "
+                "the pointer cannot reach it"
+            )
 
     def close_pointer(self) -> None:
         """Tear the cursor device down; the next call opens a fresh one.

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 from pathlib import Path
 
@@ -118,15 +119,15 @@ def test_doctor_reports_scale_for_every_monitor(session):
 @requires_desktop
 def test_a_window_on_the_right_edge_can_be_captured(session):
     """A window hanging off the right/bottom edge is clamped into renderable space (#2)."""
-    window = _movable_probe(session)
-    session.hypr.move_window(window, 2000, 1000)  # overhangs on this 2400x1350 desktop
-    shot = session.shot(window=window.address, out=Path("/tmp/agent-cu/it-edge.png"))
-    assert shot.geometry.x >= 0 and shot.geometry.y >= 0
-    right = max((m.geometry.x + m.geometry.width) for m in session.hypr.monitors())
-    bottom = max((m.geometry.y + m.geometry.height) for m in session.hypr.monitors())
-    assert shot.geometry.x + shot.geometry.width <= right
-    assert shot.geometry.y + shot.geometry.height <= bottom
-    assert shot.path.stat().st_size > 0
+    with _probe_window(session) as window:
+        session.hypr.move_window(window, 2000, 1000)  # overhangs on this 2400x1350 desktop
+        shot = session.shot(window=window.address, out=Path("/tmp/agent-cu/it-edge.png"))
+        assert shot.geometry.x >= 0 and shot.geometry.y >= 0
+        right = max((m.geometry.x + m.geometry.width) for m in session.hypr.monitors())
+        bottom = max((m.geometry.y + m.geometry.height) for m in session.hypr.monitors())
+        assert shot.geometry.x + shot.geometry.width <= right
+        assert shot.geometry.y + shot.geometry.height <= bottom
+        assert shot.path.stat().st_size > 0
 
 
 @requires_desktop
@@ -134,24 +135,28 @@ def test_read_survives_a_window_pushed_off_every_output(session):
     """Pushed entirely off, `cu read` fails with the window in the message, never a crash."""
     from agentcu.errors import UsageError
 
-    window = _movable_probe(session)
-    session.hypr.move_window(window, 9000, 9000)
-    with pytest.raises(UsageError) as caught:
-        session.read(window=window.address)
-    assert window.address in str(caught.value) or "outside every output" in str(caught.value)
-    session.hypr.move_window(window, 400, 300)
+    with _probe_window(session) as window:
+        session.hypr.move_window(window, 9000, 9000)
+        with pytest.raises(UsageError) as caught:
+            session.read(window=window.address)
+        message = str(caught.value)
+        assert window.address in message or "outside every output" in message
 
 
 @requires_desktop
-def test_move_to_an_impossible_point_reports_where_it_stopped():
-    """Beyond the logical desktop the loop must fail with both points, not hang (#4)."""
-    from agentcu.errors import PointerError
+def test_move_to_an_impossible_point_is_refused_before_the_loop():
+    """Beyond the logical desktop the call fails at once, naming the desktop (#4).
+
+    It must not spend the whole attempt budget and then report a stuck cursor: that sends
+    the caller hunting for a grabbed window that does not exist.
+    """
+    from agentcu.errors import UsageError
 
     right = max((m.geometry.x + m.geometry.width) for m in Hyprland().monitors())
-    with pytest.raises(PointerError) as caught:
+    with pytest.raises(UsageError) as caught:
         Session.local(scratch=Path("/tmp/agent-cu")).move(right + 500, 100)
-    assert caught.value.reached[0] <= right + 2
-    assert caught.value.target[0] == right + 500
+    assert "outside the desktop" in str(caught.value)
+    assert "0,0" in str(caught.value)  # the desktop rectangle is in the message
 
 
 @requires_desktop
@@ -165,6 +170,8 @@ def test_pointer_devices_do_not_accumulate(session):
 
 @requires_desktop
 def test_text_round_trips_through_a_real_gtk_widget(session):
+    # NOTE: this launches its own probe below; kept separate from the edge tests so a
+    # failure in one does not leave a stray process behind for the other.
     """Multiline and shell-hostile text arrives byte-identical, read back by the widget (#3).
 
     Reads the log the probe writes from its own `changed` signal handler, so the check
@@ -207,12 +214,41 @@ def test_text_round_trips_through_a_real_gtk_widget(session):
         process.wait(timeout=5)
 
 
-def _movable_probe(session):
-    """A real window the test may move, or skip when none is around."""
-    for window in session.windows():
-        if window.class_ in {"gtk_probe.py", "chromium", "org.omarchy.cliamp"}:
-            return window
-    pytest.skip("no disposable window to move")
+@contextlib.contextmanager
+def _probe_window(session):
+    """A window the test owns and may move: the GTK probe, launched here and restored.
+
+    Never touches a real application window: an earlier draft borrowed Chromium or the
+    media player and moved it without restoring, which Codex flagged in the second QA pass.
+    """
+    import subprocess
+    import time
+
+    probe = Path(__file__).parent / "probes" / "gtk_probe.py"
+    ready = Path("/tmp/agent-cu/it-probe-window.ready")
+    ready.unlink(missing_ok=True)
+    process = subprocess.Popen(
+        ["python3", str(probe), "--log", "/tmp/agent-cu/it-probe-window.log", "--ready", str(ready)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        for _ in range(60):
+            if ready.exists():
+                break
+            time.sleep(0.2)
+        if not ready.exists():
+            pytest.skip("the GTK probe did not start")
+        window = session.find("class:gtk_probe.py")
+        original = window.geometry
+        try:
+            yield window
+        finally:
+            session.hypr.move_window(session.find("class:gtk_probe.py"), original.x, original.y)
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
 
 
 @requires_desktop
