@@ -79,7 +79,7 @@ scripts/            install.sh, install-plugin.sh
 ## Development
 
 ```bash
-uv run --with pytest --python 3.13 python -m pytest                # 145 unit tests, no desktop
+uv run --with pytest --python 3.13 python -m pytest                # 153 unit tests, no desktop
 CU_INTEGRATION=1 uv run --with evdev --with PyGObject --with pytest --python 3.13 \
   python -m pytest -m integration                                  # real desktop, incl. a GTK probe
 ```

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import threading
 import time
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ from .locking import PointerLease, default_lock_path, pointer_lock
 from .model import Element, Geometry, Monitor, ResolvedPoint, Shot, Window
 from .pointer import Pointer
 from .query import Query
+from .shot import png_size
 
 #: Placeholder for a point whose monitor the fake layout did not know.
 _UNKNOWN_MONITOR = Monitor(name="unknown", id=-1, geometry=Geometry(0, 0, 0, 0), scale=1.0)
@@ -155,6 +158,7 @@ class Session:
         """
         desktop = self.hypr.desktop()
         monitor_region = desktop.region_for(target)
+        source_geometry: Geometry | None = None
         if target is not None:
             reason = target.degenerate_reason()
             if reason is not None:
@@ -166,6 +170,7 @@ class Session:
                         f"{target.class_} (address:{target.address}) is at {region.as_grim()}, "
                         f"outside every output — nothing to capture"
                     )
+                source_geometry = region
                 region = clamped
         effective_scale = float(scale) if scale is not None else desktop.scale_for(target)
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -178,9 +183,12 @@ class Session:
             scale=effective_scale,
             pixels=pixels,
             window=target.address if target else None,
+            source_geometry=source_geometry,
         )
         if sidecar:
             _write_sidecar(shot)
+        else:
+            _remove_sidecar(path)
         return shot
 
     # -- pointer ----------------------------------------------------------
@@ -341,10 +349,42 @@ class Session:
                 raise UsageError("a screenshot pixel needs both --shot and --pixel")
             if at is not None or point is not None:
                 raise UsageError("--pixel cannot be combined with --point or --at")
+            record = shot_record(shot, self.hypr)
+            geometry = (
+                target.geometry if target is not None
+                else self.hypr.desktop().bounding_box()
+            )
+            # The recorded scale is authoritative: it is what grim rasterised with, which
+            # `--scale` may have raised above the monitor's own (third pass).
+            effective = float(scale) if scale is not None else record.scale
+            try:
+                pixel_size = png_size(shot)
+            except (OSError, ValueError) as error:
+                raise StaleTarget(
+                    f"{shot.name} is not a readable PNG ({error}); retake it with `cu shot`"
+                ) from error
+            if record.pixels is not None and pixel_size != record.pixels:
+                raise StaleTarget(
+                    f"{shot.name} is {pixel_size[0]}x{pixel_size[1]} px but it was captured "
+                    f"at {record.pixels[0]}x{record.pixels[1]} px — the file was replaced "
+                    "since; take a fresh `cu shot`"
+                )
+            expected = (math.floor(record.geometry.width * effective),
+                        math.floor(record.geometry.height * effective))
+            if any(abs(have_ - want) > 1 for have_, want in zip(pixel_size, expected)):
+                raise StaleTarget(
+                    f"{shot.name} is {pixel_size[0]}x{pixel_size[1]} px but its recorded "
+                    f"geometry {record.geometry.as_grim()} at scale {effective:g} gives "
+                    f"{expected[0]}x{expected[1]}; the sidecar and the image disagree — "
+                    "take a fresh `cu shot`"
+                )
             current = self.find(f"address:{target.address}") if target is not None else None
-            geometry = current.geometry if current is not None else self.hypr.desktop().bounding_box()
-            origin = shot_origin(shot, self.hypr)
-            effective = float(scale) if scale is not None else self.hypr.desktop().scale_for(current)
+            if target is not None and current is not None and record.window not in (None, current.address):
+                raise StaleTarget(
+                    f"{shot.name} was captured for address:{record.window}, but the window "
+                    f"given now is {current.address}; take a fresh `cu shot`"
+                )
+            origin = record.geometry
             x = origin.x + pixel[0] / effective
             y = origin.y + pixel[1] / effective
             monitor = self.hypr.desktop().monitor_at(x, y)
@@ -354,16 +394,22 @@ class Session:
                     "which is on no output now — the layout changed since that shot"
                 )
             if current is not None:
-                if origin != current.geometry:
+                reference = record.source_geometry or origin
+                if reference != current.geometry:
                     raise StaleTarget(
-                        f"{shot.name} was captured for {current.class_} at {origin.as_grim()}, "
+                        f"{shot.name} was captured for {current.class_} at {reference.as_grim()}, "
                         f"but it is now at {current.geometry.as_grim()}; take a fresh `cu shot`"
                     )
-                if not current.geometry.contains(x, y):
+                if not origin.contains(x, y):
                     raise StaleTarget(
                         f"pixel {pixel[0]:g},{pixel[1]:g} of {shot.name} maps to {x:.0f},{y:.0f}, "
-                        f"outside {current.class_} at {current.geometry.as_grim()}"
+                        f"outside the captured region {origin.as_grim()}"
                     )
+            if current is not None and not current.geometry.contains(x, y):
+                raise StaleTarget(
+                    f"pixel {pixel[0]:g},{pixel[1]:g} of {shot.name} maps to {x:.0f},{y:.0f}, "
+                    f"outside {current.class_} at {current.geometry.as_grim()}"
+                )
             return ResolvedPoint(
                 x=round(x), y=round(y),
                 window=current.address if current is not None else "desktop",
@@ -499,45 +545,121 @@ class Session:
         return result
 
 
+@dataclass(frozen=True)
+class ShotRecord:
+    """What a PNG beside us was captured for: the region, its scale, and its owner.
+
+    `geometry` is what the image actually covers (a window is clamped to its monitor),
+    so a pixel maps through *that* rectangle and *that* scale — never through today's
+    scale, which may have changed since (Codex third pass, ADR 0009).
+    """
+
+    geometry: Geometry
+    scale: float
+    window: str | None = None
+    #: The window's own rectangle when it was captured, before the monitor clamp.
+    source_geometry: Geometry | None = None
+    #: Image size in pixels, when the sidecar recorded it.
+    pixels: tuple[int, int] | None = None
+
+
+def _sidecar_path(image: Path) -> Path:
+    return image.with_suffix(image.suffix + ".json")
+
+
+def _remove_sidecar(image: Path) -> None:
+    """Drop a sidecar so a new PNG can never be paired with an older image's metadata."""
+    try:
+        _sidecar_path(image).unlink()
+    except OSError:  # pragma: no cover - nothing to remove, or a read-only scratch dir
+        pass
+
+
 def _write_sidecar(shot: Shot) -> None:
     """Record what the image was taken for, next to it, so a later click can check it."""
-    sidecar = shot.path.with_suffix(shot.path.suffix + ".json")
     payload = {
         "path": str(shot.path),
         "geometry": shot.geometry.to_dict(),
         "scale": shot.scale,
         "pixels": {"width": shot.pixels[0], "height": shot.pixels[1]},
         "window": shot.window,
+        "source_geometry": (
+            shot.source_geometry.to_dict() if shot.source_geometry is not None else None
+        ),
     }
     try:
+        sidecar = _sidecar_path(shot.path)
         sidecar.parent.mkdir(parents=True, exist_ok=True)
         sidecar.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     except OSError:  # pragma: no cover - a read-only scratch dir must not fail a shot
         pass
 
 
-def shot_origin(shot: Path, hypr) -> Geometry:
-    """The rectangle `shot` was captured for, from `<png>.json` written beside it.
+def _geometry_from(payload: dict[str, Any], key: str) -> Geometry | None:
+    raw = payload.get(key)
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return Geometry(
+            x=int(raw["x"]), y=int(raw["y"]),
+            width=int(raw["width"]), height=int(raw["height"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
 
-    A PNG carries no origin, and an agent that passes a path from an earlier call needs
-    the geometry that accompanied it. `cu shot --json` writes the sidecar; when it is
-    missing, the rectangle is inferred from the PNG and the window it names, which is
-    close enough to detect a moved window but not to invent one.
+
+def shot_record(shot: Path, hypr=None) -> ShotRecord:
+    """The full record beside `shot`, or `UsageError` when there is none to trust.
+
+    A PNG carries no origin, scale or owner, so a pixel is only resolvable through the
+    metadata written next to it. A missing, unreadable or incomplete sidecar is refused
+    rather than guessed from the live desktop: guessing is exactly the silent wrong click
+    this path exists to prevent.
     """
-    sidecar = shot.with_suffix(shot.suffix + ".json")
+    sidecar = _sidecar_path(shot)
     if sidecar.exists():
         try:
             payload = json.loads(sidecar.read_text(encoding="utf-8"))
-            return Geometry.parse(
-                f"{payload['geometry']['x']},{payload['geometry']['y']} "
-                f"{payload['geometry']['width']}x{payload['geometry']['height']}"
-            )
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
-            pass
+        except (OSError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, dict):
+            geometry = _geometry_from(payload, "geometry")
+            try:
+                scale = float(payload["scale"])
+            except (KeyError, TypeError, ValueError):
+                scale = 0.0
+            if geometry is not None and scale > 0:
+                window = payload.get("window")
+                return ShotRecord(
+                    geometry=geometry,
+                    scale=scale,
+                    window=window if isinstance(window, str) else None,
+                    source_geometry=_geometry_from(payload, "source_geometry"),
+                    pixels=_pixels_from(payload),
+                )
     raise UsageError(
-        f"no geometry recorded beside {shot.name}; pass --scale and re-take the shot "
-        "with `cu shot --json`, or resolve with --at/--point instead"
+        f"no usable geometry recorded beside {shot.name}; re-take the shot with "
+        "`cu shot` (it writes a .json sidecar), or resolve with --at/--point instead"
     )
+
+
+def _pixels_from(payload: dict[str, Any]) -> tuple[int, int] | None:
+    raw = payload.get("pixels")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return (int(raw["width"]), int(raw["height"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def shot_origin(shot: Path, hypr=None) -> Geometry:
+    """The rectangle `shot` was captured for, from `<png>.json` written beside it."""
+    return shot_record(shot, hypr).geometry
+
+
+def _close(a: float, b: float, tolerance: float = 1e-6) -> bool:
+    return abs(a - b) <= tolerance
 
 
 def _slug(text: str, limit: int = 32) -> str:

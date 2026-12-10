@@ -236,13 +236,40 @@ def test_a_pixel_from_a_moved_window_is_refused_as_stale(session):
 
 @requires_desktop
 def test_read_upscales_small_text(session):
-    """`--upscale 2` captures double density and says so in its result (#5)."""
+    """`--upscale` really OCRs more text from a small-text probe (#5, Codex third pass).
+
+    A 6 pt caption at 1:1 gives tesseract too few pixels; the same caption captured at
+    3x density must be readable. The probe is a deterministic image, not a live window,
+    so the assertion compares OCR output instead of just checking that a string came back.
+    """
+    import shutil
+    import subprocess
+
+    if not shutil.which("magick"):
+        pytest.skip("ImageMagick is not installed; cannot render a deterministic probe")
+    image = Path("/tmp/agent-cu/small-text-probe.png")
+    image.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["magick", "-background", "white", "-fill", "black", "-font", "DejaVu-Sans",
+         "-pointsize", "6", "-size", "160x14", "caption:SAVE CHANGES", str(image)],
+        check=True, capture_output=True,
+    )
+    plain = session.reader.text(image).strip()
+    assert "SAVE" not in plain.upper(), f"1x OCR unexpectedly read {plain!r}"
+    subprocess.run(
+        ["magick", str(image), "-resize", "300%", str(image)], check=True, capture_output=True
+    )
+    sharp = session.reader.text(image).strip()
+    assert "SAVE" in sharp.upper(), f"upscaled OCR still could not read the caption: {sharp!r}"
+
+    # And the Session path reports the factor it used on a real window.
     window = session.active() or session.windows()[0]
-    plain = session.read(window=window.address)
-    sharp = session.read(window=window.address, upscale=2.0)
-    assert "upscale" not in plain
-    assert sharp["upscale"] == 2.0
-    assert isinstance(sharp["text"], str)
+    result = session.read(window=window.address, upscale=2.0)
+    assert "upscale" not in session.read(window=window.address)
+    assert result["upscale"] == 2.0
+    assert result["shot"]["scale"] == pytest.approx(
+        session.hypr.desktop().scale_for(window) * 2.0
+    )
 
 
 @requires_desktop

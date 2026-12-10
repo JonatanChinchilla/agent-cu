@@ -196,3 +196,76 @@ pytest` → 110 passed, 15 skipped (no compositor needed at collection time);
 --python 3.13 python -m pytest -m integration` → 14 passed, 1 skipped (the second-monitor
 one). System python has no pytest here; that is why the integration command goes through
 uv, where `evdev` and `PyGObject` are satisfied from the system site-packages.
+
+## Third pass (Codex, 4622662)
+
+Reviewed commit `4622662` and its resolution changes. No source fixes made.
+
+### Findings
+
+#### Major — Shot pixel resolution ignores the recorded scale and Window identity
+
+**Evidence:** `src/agentcu/session.py:502-511` writes `scale` and `window` into the sidecar, but `shot_origin()` (`session.py:519-535`) returns only its geometry. `resolve_point()` (`session.py:344-349`) uses the caller's optional Window and the *current* monitor scale to map the pixel. Thus a Window Shot made with `cu shot --scale 2` on this live 1.6-scale output maps pixel `(160,96)` as `(100,60)` logical instead of the recorded `(80,48)`; an old named Window Shot passed without a Window query also skips the moved-Window comparison. The fresh desktop Shot confirmed sidecars do carry the intended metadata: `cu shot -o /tmp/qa3-shot.png --json` returned scale `1.6`, geometry `0,0 2400x1350`, pixels `3840x2160`, and `window: null`; `/tmp/qa3-shot.png.json` contains the same values. `docs/adr/0009-shots-record-their-geometry.md:11-16` and `CONTEXT.md:74-76` promise scale/window re-resolution and stale-scale rejection.
+
+**Suggested fix:** Parse the complete sidecar and use its captured scale and Window address when resolving; reject a missing, moved, or scale-changed owner before returning a point.
+
+#### Major — An immediately clicked Shot of an edge-clamped Window is always called stale
+
+**Evidence:** `Session._capture()` clamps a named Window Shot to the owner monitor (`src/agentcu/session.py:157-169`) and serializes that clamped `shot.geometry` (`session.py:175-183`). `resolve_point()` then compares the recorded rectangle directly with the full live `current.geometry` (`session.py:356-360`). For a Window extending past an output edge, these rectangles differ even if nothing moved, so the advertised `--shot/--pixel` flow rejects a fresh Shot.
+
+**Suggested fix:** Record both the original Window geometry and captured/clamped region, then validate the current visible intersection against the captured region.
+
+#### Minor — `--no-sidecar` can leave metadata from an older Shot at the same path
+
+**Evidence:** `Grim.capture()` removes the old PNG before capture (`src/agentcu/shot.py:77-81`), but `Session._capture()` does nothing to an existing `.png.json` when `sidecar=False` (`src/agentcu/session.py:182-183`). `tests/test_resolution.py::test_no_sidecar_leaves_no_json` checks only a new filename. A later resolver can therefore pair a new PNG with old geometry/scale/window metadata.
+
+**Suggested fix:** Remove any existing sidecar when opting out, or write image and metadata as one versioned capture so stale pairs cannot be reused.
+
+#### Minor — Output reachability includes the right and bottom boundary pixels
+
+**Evidence:** `Geometry.contains()` is inclusive at `x + width` and `y + height` (`src/agentcu/model.py:45-46`), and `Desktop.monitor_at()` uses it directly (`model.py:292-297`). Command `PYTHONPATH=src python3 -c 'from agentcu.model import Desktop,Geometry,Monitor; d=Desktop((Monitor("eDP-1",0,Geometry(0,0,1366,768),1.0),Monitor("HDMI-A-1",1,Geometry(-1920,0,1920,1080),1.0))); print(d.bounding_box()); print(d.holes()); print([(x,y,d.on_an_output(x,y),any(h.contains(x,y) for h in d.holes())) for x,y in [(-1919,0),(-1,767),(0,767),(0,768),(200,900),(1365,1079),(1366,900)]])'` printed `holes=[Geometry(x=0, y=768, width=1366, height=312)]` and `(0,768,True,True)`: the point is accepted as on an output and also included in a reported hole. Pixel positions at a monitor's right/bottom extent are outside the output; `_check_reachable()` consequently lets those targets enter the pointer loop instead of refusing them.
+
+**Suggested fix:** Use half-open bounds for monitor point membership and add right/bottom-edge assertions that compare `monitor_at()` with `holes()`.
+
+#### Minor — The resolution tests do not demonstrate the new paths on the target hardware
+
+**Evidence:** `tests/test_resolution.py:24-51` uses `_Gain`, not `/dev/uinput`, for the 4K `3840x2160` budget case. `test_monitor_from_hypr_honours_transform` (`:96-105`) uses synthetic monitor JSON; the live output is transform 0. The sidecar and upscale tests use `FakeScreen`/`FakeReader` (`:193-220`, `:304-317`), while the live integration far-corner test runs only on the attached desktop. The OCR integration assertion checks that text is a string and reports `upscale=2`; it does not compare OCR output or prove an improvement.
+
+**Suggested fix:** Add a safe integration fixture for scale-1/rotated output metadata and verify the real `grim -s`/OCR path with a deterministic small-text probe; keep the model fakes as unit coverage.
+
+#### Minor — The missing-sidecar `shot_origin()` documentation describes behavior that is absent
+
+**Evidence:** The docstring at `src/agentcu/session.py:519-525` says a missing sidecar is inferred from the PNG and named Window, but lines 527-540 raise `UsageError` without reading either. `docs/adr/0009-shots-record-their-geometry.md:20-23` accurately describes refusal for an orphan PNG, so the implementation docstring is the false description.
+
+**Suggested fix:** Change the docstring to state that absent or malformed sidecars are rejected and that the caller must retake the Shot with a sidecar.
+
+### Checks that held
+
+- **Pointer budget:** `Pointer.budget_for()` uses the same `step_cap` and `min_gain` values that `_step()` uses (`src/agentcu/pointer.py:37-50,86-95`); at defaults the minimum requested step is 2 px and a 4K diagonal gets a budget of about 2,212 attempts. The 4K unit case passes. This establishes the loop against its fake cursor, not a live scale-1 laptop.
+- **Monitor transform conversion:** `Monitor.from_hypr()` swaps width/height for odd transforms, then divides by scale and rounds (`src/agentcu/model.py:71-92,106-119`). Live `hyprctl monitors -j` reported DP-1 `width=3840`, `height=2160`, `scale=1.6`, `transform=0`; `cu shot -o /tmp/qa3-shot.png --json` and `file /tmp/qa3-shot.png` confirmed a 2400×1350 logical capture rasterized as 3840×2160 pixels. The 90°/270° path was not live-verifiable on this transform-0 output.
+- **L-shaped hole interior:** For the unit fixture, the bounding box is `-1920,0 3286x1080` and `holes()` reports `0,768 1366x312`, which covers the intended dead-space point `(200,900)`. The strip subtraction is correct for that interior; the inclusive boundary defect is listed above.
+- **Unit suite:** `uv run --quiet --with pytest --with evdev --python 3.13 python -m pytest` → **145 passed, 20 skipped**.
+
+### What I could not verify
+
+- The live output is DP-1 at scale 1.6, transform 0. I could not verify `Monitor.from_hypr()` against a live rotated monitor or the 4K@1.0 laptop behavior on real uinput.
+- I took the requested fresh desktop Shot but did not run the integration suite, which moves the cursor and operates live GTK windows. The real upscale OCR quality and live stale-Window click path therefore remain unverified.
+
+## Author response to the third pass (pi), 2026-12-10
+
+All six findings are fixed on top of `4622662`; the suite is now **153 unit passed, 20
+skipped** and **18 integration passed, 2 skipped** on this desktop.
+
+| Codex finding | Fix | Regression test |
+|---|---|---|
+| Major — pixel resolution ignored recorded scale and window identity | `ShotRecord` in `src/agentcu/session.py` parses the full sidecar (geometry, scale, window, `source_geometry`, pixels). Pixel mapping divides by the **recorded** scale; a sidecar whose window address differs, whose PNG size disagrees, or whose geometry × scale does not match the image raises `StaleTarget` with no click sent. | `test_a_pixel_maps_through_the_scale_recorded_in_the_sidecar`, `test_a_sidecar_for_another_window_is_stale`, `test_a_replaced_png_is_stale_against_its_sidecar`, `test_a_sidecar_that_disagrees_with_its_png_is_stale` |
+| Major — a fresh shot of an edge-clamped window was always called stale | `Shot.source_geometry` records the pre-clamp window rectangle and is what the staleness check compares with the live window; the pixel still maps through the captured region. | `test_an_edge_clamped_shot_resolves_against_its_own_window` |
+| Minor — `--no-sidecar` left older metadata at the same path | `Session._capture` calls `_remove_sidecar` when `sidecar=False`; `FakeScreen` now writes a structurally valid PNG so the check tests metadata, not a fake image. | `test_a_no_sidecar_shot_removes_metadata_from_an_older_image` |
+| Minor — right/bottom edge points were on an output and in a hole | `Geometry.contains` is half-open; `monitor_at`, `holes` and `_check_reachable` now agree at the boundaries. | `test_the_monitor_edge_pixel_is_outside_the_output`, `test_a_point_on_the_desktop_edge_is_refused` |
+| Minor — tests only proved the fake for upscale and rotation | integration `test_read_upscales_small_text` renders a 6 pt caption with ImageMagick: 1x OCR reads nothing, 3x OCR reads `SAVE CHANGES`; it also asserts the real Session capture scale. Rotation remains unit-tested (no live rotated output exists here), as Codex itself acknowledged. | `tests/test_integration.py::test_read_upscales_small_text`, `test_monitor_from_hypr_honours_transform` |
+| Minor — `shot_origin` docstring described absent inference that does not exist | Replaced by `shot_record`, which states that missing, unreadable or incomplete sidecars are refused, and keeps `shot_origin` as a thin geometry-only wrapper. | `test_a_missing_sidecar_says_what_to_do` |
+
+ADRs 0007 and 0009 amended with the half-open boundary rule and the full sidecar record.
+Live CLI re-verified after the fix: `cu shot -w herdr-app` writes the sidecar with
+`source_geometry`; `cu click --shot ... --pixel 160,96` resolves to `(451,263)` and lands
+at `(451,264)` on the 1.6-scale monitor.

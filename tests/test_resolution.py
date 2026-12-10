@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 import pytest
+from conftest import fake_png
 
 from agentcu.errors import PointerError, StaleTarget, UsageError
 from agentcu.model import Desktop, Geometry, Monitor, Window, logical_size
@@ -292,10 +293,10 @@ def test_a_pixel_needs_its_shot():
 def test_a_missing_sidecar_says_what_to_do():
     session, window = _one_window_session()
     orphan = Path("/tmp/agent-cu-tests/orphan.png")
-    orphan.write_bytes(b"\x89PNG\r\n\x1a\n")
+    orphan.write_bytes(fake_png(4, 4))
     with pytest.raises(UsageError) as caught:
         session.resolve_point(shot=orphan, window=window.address, pixel=(1, 1))
-    assert "cu shot --json" in str(caught.value)
+    assert "cu shot" in str(caught.value) and "sidecar" in str(caught.value)
 
 
 # --- finding 5: small text needs more pixels than the panel gives -----------
@@ -325,3 +326,103 @@ def test_the_budgeted_pointer_works_on_a_small_laptop_desktop():
     session = _session_on(Desktop((LAPTOP,)))
     landed = session.move(1360, 760)  # refused only if off the layout, never for size
     assert abs(landed[0] - 1360) <= 2 and abs(landed[1] - 760) <= 2
+
+
+# --- Codex third pass on 4622662: six findings -----------------------------
+
+
+def test_the_monitor_edge_pixel_is_outside_the_output():
+    """`Geometry` is half-open: `x + width` is the first pixel of the next position.
+
+    Inclusive bounds made `monitor_at(0, 768)` answer LAPTOP while `holes()` also reported
+    that point as a hole, so a point on a monitor's right/bottom edge both passed and failed
+    the reachability check depending on which one was asked.
+    """
+    desktop = Desktop((LAPTOP, EXTERNAL))
+    assert desktop.on_an_output(0, 767)
+    assert not desktop.on_an_output(0, 768), "the bottom edge is out of the output"
+    assert not desktop.on_an_output(1366, 100), "the right edge is out of the output"
+    assert desktop.on_an_output(1365, 767)
+    for monitor in desktop.monitors:
+        edge_x = monitor.geometry.x + monitor.geometry.width
+        edge_y = monitor.geometry.y + monitor.geometry.height
+        assert desktop.monitor_at(edge_x, monitor.geometry.y) is not monitor
+        assert desktop.monitor_at(monitor.geometry.x, edge_y) is not monitor
+
+
+def test_a_point_on_the_desktop_edge_is_refused():
+    session = _session_on(Desktop((LAPTOP,)))
+    with pytest.raises(UsageError):
+        session.click_point(1366, 100)
+
+
+def test_a_pixel_maps_through_the_scale_recorded_in_the_sidecar():
+    """A shot taken with `--scale 2` must map its pixels at 2, not at today's 1.6."""
+    session, window = _one_window_session()
+    out = Path("/tmp/agent-cu-tests/scaled.png")
+    session.shot(window=window.address, out=out, scale=2.0)
+    resolved = session.resolve_point(shot=out, window=window.address, pixel=(160, 96))
+    # 312 + 160/2 = 392, 287 + 96/2 = 335 -- the recorded scale, not 1.6's 412,347
+    assert (resolved.x, resolved.y) == (392, 335)
+
+
+def test_a_sidecar_that_disagrees_with_its_png_is_stale():
+    """Rewrite the recorded scale: the image is 2073x1532 px, scale 1.0 would say 1296x958."""
+    session, window = _one_window_session()
+    out = Path("/tmp/agent-cu-tests/rescaled.png")
+    session.shot(window=window.address, out=out)
+    payload = json.loads(out.with_suffix(".png.json").read_text())
+    payload["scale"] = 1.0
+    out.with_suffix(".png.json").write_text(json.dumps(payload))
+    with pytest.raises(StaleTarget) as caught:
+        session.resolve_point(shot=out, window=window.address, pixel=(160, 96))
+    assert "the sidecar and the image disagree" in str(caught.value)
+
+
+def test_a_sidecar_for_another_window_is_stale():
+    session, window = _one_window_session()
+    out = Path("/tmp/agent-cu-tests/other.png")
+    session.shot(window=window.address, out=out)
+    payload = json.loads(out.with_suffix(".png.json").read_text())
+    payload["window"] = "0xdeadbeef"
+    out.with_suffix(".png.json").write_text(json.dumps(payload))
+    with pytest.raises(StaleTarget) as caught:
+        session.resolve_point(shot=out, window=window.address, pixel=(160, 96))
+    assert "0xdeadbeef" in str(caught.value)
+
+
+def test_a_replaced_png_is_stale_against_its_sidecar():
+    session, window = _one_window_session()
+    out = Path("/tmp/agent-cu-tests/replaced.png")
+    session.shot(window=window.address, out=out)
+    out.write_bytes(fake_png(8, 8))  # a different image under the same name
+    with pytest.raises(StaleTarget) as caught:
+        session.resolve_point(shot=out, window=window.address, pixel=(4, 4))
+    assert "the file was replaced" in str(caught.value)
+
+
+def test_an_edge_clamped_shot_resolves_against_its_own_window():
+    """A window wider than its monitor is clamped for the capture; a fresh shot must not
+    then be called stale because the recorded rectangle is smaller than the live one."""
+    wide = Window.from_hypr({
+        "address": "0x556e2d6a4100", "class": "wide", "title": "wide",
+        "at": [-40, 200], "size": [1296, 958], "workspace": {"id": 1},
+        "monitor": 1, "xwayland": False, "mapped": True,
+    })
+    session = _session_on(Desktop((DP1,)), [wide])
+    out = Path("/tmp/agent-cu-tests/clamped.png")
+    shot = session.shot(window="wide", out=out)
+    assert shot.geometry.x == 0, "the capture is clamped to the monitor"
+    assert shot.source_geometry is not None and shot.source_geometry.x == -40
+    resolved = session.resolve_point(shot=out, window="wide", pixel=(160, 96))
+    # clamped origin is 0,200: 0 + 160/1.6 = 100, 200 + 96/1.6 = 260
+    assert (resolved.x, resolved.y) == (100, 260)
+
+
+def test_a_no_sidecar_shot_removes_metadata_from_an_older_image():
+    session, window = _one_window_session()
+    out = Path("/tmp/agent-cu-tests/reused.png")
+    session.shot(window=window.address, out=out)
+    assert out.with_suffix(".png.json").exists()
+    session.shot(window=window.address, out=out, sidecar=False)
+    assert not out.with_suffix(".png.json").exists(), "an old sidecar must not pair with a new PNG"

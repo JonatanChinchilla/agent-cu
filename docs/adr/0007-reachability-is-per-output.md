@@ -26,5 +26,9 @@ loop, naming every output, tells the caller to pick a point on a real monitor.
 - A point on any output is still reached by the same closed loop (ADR 0002).
 - `holes()` is a row-strip subtraction of the output rectangles from the bounding box;
   it is diagnostic, not an extra authority that could disagree with `monitor_at`.
+  **Amendment (2026-12-10, Codex third pass):** to keep them from disagreeing at all,
+  `Geometry.contains` is half-open (`x <= px < x + width`, likewise for y), so a point on
+  a monitor's right or bottom edge — the first line of the neighbouring position — is
+  outside that output instead of being both on it and inside a reported hole.
 - Multi-output pointer travel crosses a hole only if the caller asks for it; the driver
   does not route around dead space.

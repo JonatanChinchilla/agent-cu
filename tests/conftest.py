@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import math
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 import pytest
@@ -139,7 +142,21 @@ class FakeCursor:
         self.clicks.append(button)
 
 
+def fake_png(width: int, height: int) -> bytes:
+    """A minimal but structurally valid PNG of the given size.
+
+    `png_size` walks the chunk stream and refuses a signature-only stub, so fakes that
+    claim a rasterised size must write a header that agrees with it.
+    """
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    ihdr = struct.pack(">I", len(header)) + b"IHDR" + header + struct.pack(">I", zlib.crc32(b"IHDR" + header))
+    iend = struct.pack(">I", 0) + b"IEND" + struct.pack(">I", zlib.crc32(b"IEND"))
+    return b"\x89PNG\r\n\x1a\n" + ihdr + iend
+
+
 class FakeScreen:
+    """A grim fake that writes a *valid* 1x1 PNG and reports the rasterised size."""
+
     def __init__(self, scale: float = 1.6) -> None:
         self.scale = scale
         self.calls: list[tuple[str, Path, float | None]] = []
@@ -151,12 +168,11 @@ class FakeScreen:
         effective = scale if scale is not None else self.scale
         self.calls.append((geometry.as_grim(), out, scale))
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 25)
         # grim rasterises with floor, observed on this monitor: 1296*1.6 = 2073.6 ->
         # 2073 and 958*1.6 = 1532.8 -> 1532. round() would give one pixel too many.
-        import math
-
-        return (math.floor(geometry.width * effective), math.floor(geometry.height * effective))
+        pixels = (math.floor(geometry.width * effective), math.floor(geometry.height * effective))
+        out.write_bytes(fake_png(*pixels))
+        return pixels
 
 
 class FakeKeyboard:

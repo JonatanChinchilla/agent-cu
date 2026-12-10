@@ -43,7 +43,13 @@ class Geometry:
         return (self.x + self.width // 2, self.y + self.height // 2)
 
     def contains(self, x: float, y: float) -> bool:
-        return self.x <= x <= self.x + self.width and self.y <= y <= self.y + self.height
+        """Half-open membership: the right and bottom edges are outside.
+
+        A point at `x+width` is the first pixel of the *next* position; including it made
+        `Desktop.monitor_at()` accept a point that `Desktop.holes()` also reported as a
+        hole (Codex third pass). The renderer's last visible pixel is `x+width-1`.
+        """
+        return self.x <= x < self.x + self.width and self.y <= y < self.y + self.height
 
     def relative(self, x: float, y: float) -> tuple[int, int]:
         """Map a point inside this rectangle to absolute desktop coordinates."""
@@ -235,6 +241,8 @@ class Shot:
     scale: float
     pixels: tuple[int, int]
     window: str | None = None
+    #: Original window rectangle before a clamp; equals `geometry` for a desktop shot.
+    source_geometry: Geometry | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -243,6 +251,9 @@ class Shot:
             "scale": self.scale,
             "pixels": {"width": self.pixels[0], "height": self.pixels[1]},
             "window": self.window,
+            "source_geometry": (
+                self.source_geometry.to_dict() if self.source_geometry is not None else None
+            ),
         }
 
     def to_desktop(self, px: float, py: float) -> tuple[int, int]:
