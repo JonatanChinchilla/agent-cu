@@ -59,3 +59,22 @@ class PointerError(CuError):
             f"{target[0]:.0f},{target[1]:.0f}; input may be grabbed by the focused window",
             capability="pointer",
         )
+
+
+class PointerBusy(CuError):
+    """Another process held the pointer lock for longer than the caller would wait.
+
+    Raised rather than running anyway: two closed loops reading each other's cursor
+    motion look exactly like a stuck cursor, so a caller that wants to overlap must say so
+    with a longer timeout instead of getting silent corruption (ADR 0002).
+    """
+
+    def __init__(self, holder: str, waited: float) -> None:
+        self.holder = holder
+        self.waited = waited
+        where = f"{holder} has held" if holder else "another process has held"
+        super().__init__(
+            f"pointer is busy: {where} the pointer lock for more than {waited:g}s; "
+            "retry, or raise the timeout if that call is legitimately slow",
+            capability="pointer",
+        )

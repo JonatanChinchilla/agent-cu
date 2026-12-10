@@ -30,8 +30,17 @@ working, but they now delegate.
 
 The rule for a window that spans monitors: the scale of the monitor that **owns** it
 (`window.monitor` from `hyprctl clients -j`) wins, not an average and not the largest.
-Hyprland assigns exactly one monitor to a toplevel; there is no spanning window in the
+Hyprland assigns exactly one monitor to a toplevel, so there is no spanning window in the
 layout model. A window whose monitor id is unknown falls back to the focused monitor.
+
+The consequence for a capture is deliberate and worth stating: `Session._capture` clamps a
+named window's rectangle to its owner monitor (`Geometry.clamp`). If a Window's rectangle
+ever did cross an output boundary, the part on the other output is cropped out of the
+Shot — the Shot is "this window as seen on the monitor that owns it". A Window reported
+outside its own monitor rectangle is treated as a stale layout and refused with
+"outside every output" rather than captured from the wrong screen. A future
+multi-output capture would need a different policy (one Shot per output, stitched), and
+`tests/test_capture_edges.py` pins today's behaviour.
 
 ## Consequences
 

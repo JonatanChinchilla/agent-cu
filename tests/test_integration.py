@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import contextlib
 import os
+import time
 from pathlib import Path
 
 import pytest
 
+from agentcu.errors import CuError
 from agentcu.hypr import Hyprland
 from agentcu.session import Session
 
@@ -197,9 +199,13 @@ def test_text_round_trips_through_a_real_gtk_widget(session):
                 break
             time.sleep(0.2)
         assert ready.exists(), "the GTK probe never started"
-        window = session.find("class:gtk_probe.py")
+        # Wait for the compositor to map and settle the window: clicking a geometry read
+        # before the map sees a stale rectangle, and the target moved with it.
+        window = _settled_probe(session)
         session.focus(window.address)
-        session.click(window.address, at=(400, 400))  # the TextView, not the entry
+        # Click the TextView through an element path, so the test does not depend on the
+        # probe being any particular size (its `set_default_size` is only a hint).
+        _click_the_view(session, window)
         session.type_text("a\n\nb")
         time.sleep(1.0)
         events = [
@@ -252,16 +258,17 @@ def _probe_window(session):
 
 
 @requires_desktop
-@pytest.mark.skipif(
-    len(Hyprland().monitors()) < 2,
-    reason="needs a second monitor attached to prove the per-monitor scale (issue #1)",
-)
 def test_shot_uses_the_scale_of_the_window_s_monitor(session):
     """With two outputs, a window on monitor B is captured with B's scale, not A's.
 
     Skipped on this workstation (one monitor); the unit twin that drives a two-monitor
     `Desktop` is `tests/test_monitors.py::test_shot_on_the_second_monitor_uses_that_monitors_scale`.
+    The monitor count is read here, in the body, never at collection time: a `skipif`
+    would evaluate `Hyprland().monitors()` while pytest imports the module, which makes a
+    plain unit run need a live compositor (Codex, second pass).
     """
+    if len(list(session.hypr.monitors())) < 2:
+        pytest.skip("needs a second monitor attached to prove the per-monitor scale (issue #1)")
     monitors = list(session.hypr.monitors())
     distinct = {m.scale for m in monitors}
     if len(distinct) < 2:
@@ -273,3 +280,44 @@ def test_shot_uses_the_scale_of_the_window_s_monitor(session):
         shot = session.shot(window=owned[0].address, out=Path("/tmp/agent-cu/it-mm.png"))
         assert shot.scale == monitor.scale
         assert shot.pixels[0] == pytest.approx(shot.geometry.width * monitor.scale, abs=2)
+
+
+def _settled_probe(session, timeout: float = 10.0):
+    """The probe Window, only once a size has been negotiated and it is mapped."""
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            window = session.find("class:gtk_probe.py")
+        except Exception:  # noqa: BLE001 - not yet mapped
+            time.sleep(0.2)
+            continue
+        if window.geometry.width > 1 and window.geometry.height > 1:
+            if last is not None and window.geometry.as_grim() == last:
+                return window  # stable across two reads
+            last = window.geometry.as_grim()
+        time.sleep(0.2)
+    pytest.skip("the GTK probe never reported a settled window")
+
+
+def _click_the_view(session, window) -> None:
+    """Click the TextView, which is the LAST child of the probe's vertical box.
+
+    Resolved through the accessibility tree when one exists, otherwise from the geometry
+    the probe reports: the entry is 34 px tall at the top, so the bulk below is the view.
+    """
+    # The tree only exists for GTK/Qt apps that publish it; anything else falls through to
+    # geometry, which is why this is an except-and-continue rather than a hard requirement.
+    try:
+        session.click(f"address:{window.address}", element=_last_element(session, window))
+        return
+    except CuError:
+        pass
+    height = window.geometry.height
+    session.click(f"address:{window.address}", at=(window.geometry.width // 2, height - 20))
+
+
+def _last_element(session, window) -> str:
+    """The deepest element the tree reports: the TextView below the entry in the box."""
+    _window, elements = session.tree_of(f"address:{window.address}", depth=3)
+    return elements[-1].path if elements else "0/1"

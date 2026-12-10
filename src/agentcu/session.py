@@ -9,8 +9,8 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-from .errors import MissingCapability, UsageError
-from .locking import pointer_lock
+from .errors import MissingCapability, PointerBusy, UsageError
+from .locking import PointerLease, default_lock_path, pointer_lock
 from .model import Element, Geometry, Shot, Window
 from .pointer import Pointer
 from .query import Query
@@ -37,6 +37,8 @@ class Session:
         cursor=None,
         scratch: Path | None = None,
         pointer: Pointer | None = None,
+        pointer_timeout: float = 30.0,
+        pointer_lock_path: Path | None = None,
     ) -> None:
         self.hypr = hypr
         self.screen = screen
@@ -46,6 +48,12 @@ class Session:
         self._cursor = cursor
         self._pointer = pointer
         self.scratch = Path(scratch) if scratch else Path("/tmp/agent-cu")
+        # The pointer lock is machine-wide on purpose: `scratch` varies per call, and two
+        # processes coordinating through different files would not be coordinating at all.
+        self.pointer_timeout = float(pointer_timeout)
+        self.pointer_lock_path = (
+            Path(pointer_lock_path) if pointer_lock_path is not None else default_lock_path()
+        )
 
     # -- construction -----------------------------------------------------
 
@@ -238,11 +246,19 @@ class Session:
                 self.close_pointer()
 
     @contextlib.contextmanager
-    def _pointer_section(self) -> Iterator[bool]:
-        """Serialise one pointer call against threads here and other `cu` processes."""
+    def _pointer_section(self) -> Iterator[PointerLease]:
+        """Serialise one pointer call against threads here and other `cu` processes.
+
+        The thread lock makes same-Session reentrancy safe; the `flock` is what actually
+        coordinates processes. A lease that could not be taken raises `PointerBusy`
+        instead of running anyway (ADR 0002): two concurrent closed loops each read the
+        other's cursor motion as a stuck cursor, so "busy" is the honest answer.
+        """
         with Session._POINTER_LOCK:
-            with pointer_lock(self.scratch / "pointer.lock") as held:
-                yield held
+            with pointer_lock(self.pointer_lock_path, self.pointer_timeout) as lease:
+                if not lease.held:
+                    raise PointerBusy(lease.holder, self.pointer_timeout)
+                yield lease
 
     def _check_reachable(self, x: float, y: float) -> None:
         """Reject a target no amount of stepping can reach, before burning the budget.

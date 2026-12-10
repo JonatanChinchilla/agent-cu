@@ -36,14 +36,23 @@ after `cu move`, zero `agent-cu` devices left after three calls.
 
 **Concurrent calls are serialised — across processes too.** A process-wide reentrant lock
 (`Session._POINTER_LOCK`) alone would only serialise threads inside one interpreter, so it
-is wrapped around a real `flock(2)` on `<scratch>/pointer.lock` (`agentcu.locking.pointer_lock`).
-Two `cu` processes now take the pointer in turn: the `flock` is held for one whole closed
-loop, so a second process waits (up to 30 s) instead of reading a cursor its rival is
-moving. If the lock cannot be taken in time the call still proceeds — refusing to click
-because another process is busy would be worse than a degraded loop, whose tolerance and
-budget already handle a contended cursor. The `RLock` makes the same-thing-twice case
-(threads sharing one `Session`) reentrant; `flock` alone is *not* reentrant, because it is
-held per open file description.
+is wrapped around a real `flock(2)` (`agentcu.locking.pointer_lock`). Two `cu` processes
+take the pointer in turn: the `flock` is held for one whole closed loop, so a second
+process waits instead of reading a cursor its rival is moving. The `RLock` makes the
+same-thing-twice case (threads sharing one `Session`) reentrant; `flock` alone is *not*
+reentrant, because it is held per open file description.
+
+The lock path is machine-wide and **not** derived from `Session.scratch`
+(`agentcu.locking.default_lock_path()` → `$XDG_STATE_HOME/agent-cu/pointer.lock`):
+`scratch` is a per-call capture directory, and two processes coordinating through
+different files would not be coordinating at all. The wait is `Session.pointer_timeout`,
+exposed as `cu --pointer-timeout SECONDS`, default 30 s. When it expires the call does
+**not** proceed: it raises `PointerBusy`, naming the holder's pid. Running anyway after a
+timeout would be the silent degradation this lock exists to prevent — two closed loops
+each read the other's motion as a stuck cursor and both burn their budgets, and the
+resulting `PointerError` would blame a window that is not grabbing anything (Codex's
+second pass). The error's `exit_code` is 1 and its `capability` is `pointer`, so a caller
+can simply retry.
 
 **Failure text.** `PointerError` carries `target` and `reached` as fields in addition to the
 message, so a caller can decide whether to retry, widen the tolerance, or report where the

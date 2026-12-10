@@ -14,14 +14,46 @@ from .errors import MissingCapability
 from .model import Geometry
 from .proc import have, run
 
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+#: signature 8 + IHDR length/type 8 + IHDR data 13 + IHDR CRC 4 + IEND length/type/CRC 12
+_MINIMAL_PNG = 8 + 8 + 13 + 4 + 12
+
 
 def png_size(path: Path) -> tuple[int, int]:
-    """Read width and height out of a PNG's IHDR chunk."""
-    with path.open("rb") as handle:
-        header = handle.read(33)
-    if len(header) < 24 or header[:8] != b"\x89PNG\r\n\x1a\n":
+    """Read width and height out of a PNG's IHDR chunk, having checked the chunk stream.
+
+    A truncated download also starts with the 8-byte signature and has 24 bytes, so the
+    signature alone would accept a file no decoder can open. Walk the chunk headers
+    (length, type, data, CRC) far enough to confirm the IHDR is complete and that the
+    stream ends with the mandatory empty IEND; only then is the size trusted.
+    """
+    data = path.read_bytes()
+    if len(data) < _MINIMAL_PNG or data[:8] != _PNG_SIGNATURE:
         raise MissingCapability(f"{path} is not a readable PNG", capability="shot")
-    width, height = struct.unpack(">II", header[16:24])
+    offset = 8
+    width = height = None
+    complete = False
+    while offset + 8 <= len(data):
+        length = struct.unpack(">I", data[offset : offset + 4])[0]
+        kind = data[offset + 4 : offset + 8]
+        end = offset + 8 + length
+        if end + 4 > len(data):
+            break  # a chunk that overruns the file: truncation
+        if kind == b"IHDR":
+            if length != 13:
+                raise MissingCapability(f"{path} has a malformed IHDR", capability="shot")
+            width, height = struct.unpack(">II", data[offset + 8 : offset + 16])
+        if kind == b"IEND":
+            complete = True
+            break
+        offset = end + 4  # skip the chunk CRC
+    if width is None or height is None:
+        raise MissingCapability(f"{path} has no IHDR chunk", capability="shot")
+    if not complete:
+        raise MissingCapability(
+            f"{path} is a truncated PNG ({len(data)} bytes, no IEND): the capture did not finish",
+            capability="shot",
+        )
     return (int(width), int(height))
 
 

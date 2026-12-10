@@ -8,6 +8,7 @@ empty. Neither may reach a caller as an empty image reported as success.
 from __future__ import annotations
 
 import dataclasses
+import struct
 from pathlib import Path
 
 import pytest
@@ -111,3 +112,81 @@ def test_a_window_at_its_monitor_s_origin_is_kept_whole(desktop):
     shot = desktop["session"].shot(window="class:herdr-app", out=OUT)
     assert shot.geometry.as_grim() == "1920,0 1000x800"
     assert shot.scale == 1.0
+
+
+def _chunk(kind: bytes, payload: bytes) -> bytes:
+    import zlib
+
+    return (
+        struct.pack(">I", len(payload))
+        + kind
+        + payload
+        + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+    )
+
+
+def _png(width: int, height: int) -> bytes:
+    import zlib
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def test_png_size_reads_a_real_chunk_stream(tmp_path):
+    from agentcu.shot import png_size
+
+    path = tmp_path / "good.png"
+    path.write_bytes(_png(3, 4))
+    assert png_size(path) == (3, 4)
+
+
+def test_png_size_rejects_a_truncated_file_the_signature_alone_would_accept(tmp_path):
+    """A cut-off capture has the signature and 24 bytes; only the chunk stream shows it."""
+    from agentcu.shot import png_size
+
+    path = tmp_path / "truncated.png"
+    path.write_bytes(_png(3, 4)[:-20])  # complete IHDR, no IEND
+    with pytest.raises(Exception) as caught:
+        png_size(path)
+    assert "truncated" in str(caught.value)
+    assert "53 bytes" in str(caught.value)
+
+
+def test_png_size_rejects_a_header_without_a_chunk_stream(tmp_path):
+    from agentcu.shot import png_size
+
+    path = tmp_path / "signature-only.png"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 25)
+    with pytest.raises(Exception) as caught:
+        png_size(path)
+    assert "not a readable PNG" in str(caught.value)
+
+
+def test_png_size_rejects_a_file_under_the_minimal_png_size(tmp_path):
+    """Too short to hold even IHDR+IEND: rejected before any chunk is trusted."""
+    from agentcu.shot import png_size
+
+    path = tmp_path / "tiny.png"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 10_000) + b"IHDR" + b"\x00" * 20)
+    with pytest.raises(Exception) as caught:
+        png_size(path)
+    assert "not a readable PNG" in str(caught.value)
+
+
+def test_png_size_rejects_a_chunk_that_overruns_the_file(tmp_path):
+    """A plausible IHDR followed by a chunk length past EOF: truncation, not a crash."""
+    from agentcu.shot import png_size
+
+    body = _png(3, 4)
+    # keep the real IHDR, then append a chunk header promising 10 kB that is not there
+    path = tmp_path / "overrun.png"
+    path.write_bytes(body[:-12] + struct.pack(">I", 10_000) + b"IDAT" + b"\x00" * 8)
+    with pytest.raises(Exception) as caught:
+        png_size(path)
+    assert "truncated" in str(caught.value)

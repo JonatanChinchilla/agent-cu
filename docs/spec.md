@@ -99,9 +99,14 @@ Omarchy bar plugin shows the driver's health at a glance.
   raises a `UsageError` naming it.
 - **Pointer lifetime**: the `uinput` device is opened per pointer call and closed in a
   `finally`; pointer calls are serialised by a reentrant thread lock wrapped around a
-  cross-process `flock` on `<scratch>/pointer.lock` (ADR 0002, amendment).
-  `PointerError` carries `target` and `reached` as fields, and a target outside the monitor
-  bounding box is refused up front instead of consuming the budget.
+  cross-process `flock` on `$XDG_STATE_HOME/agent-cu/pointer.lock` (ADR 0002, amendment).
+  The wait is `--pointer-timeout` (30 s default) and its expiry raises `PointerBusy`,
+  naming the holder, rather than running a second closed loop. `PointerError` carries
+  `target` and `reached` as fields, and a target outside the monitor bounding box is
+  refused up front instead of consuming the budget.
+- **PNG validation**: a Shot's pixel size is read only after the chunk stream checks out —
+  signature, a complete IHDR, and the terminating IEND. A signature-plus-24-bytes truncated
+  file is rejected as truncated, never accepted as an image.
 - **Focus**: `hl.dispatch(hl.dsp.focus({window = "address:0x..."}))` through `hyprctl repl`,
   because `hyprctl dispatch focuswindow` is broken on Hyprland 0.57.2. The REPL also
   accepts `hl.dsp.event("focuswindow address:...")` but that prints a Dispatcher and does

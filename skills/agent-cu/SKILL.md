@@ -143,6 +143,16 @@ cu read                         # the focused window
 expected for Electron, Qt and terminal windows. Fall back to `cu read`, then to
 `cu shot` + your own eyes on the PNG.
 
+## Concurrency
+
+Only one `cu` process drives the pointer at a time: a machine-wide `flock` serialises
+`click` and `move` across processes, and a second caller waits up to `--pointer-timeout`
+seconds (30 by default) before failing with `pointer is busy: pid N has held the pointer
+lock`. Retry, or raise the timeout if the other call is legitimately slow. A `cu move x y`
+target outside the monitor layout fails at once, naming the desktop rectangle, instead of
+spending the attempt budget. A Shot's PNG is validated (complete chunk stream) before its
+size is trusted, so a truncated capture is an error, never an image.
+
 ## What it will not do
 
 - It does not decide anything for you. It has no notion of a task, a goal, or a "next step":

@@ -115,3 +115,84 @@ Still open from the report, deliberately:
 - Stories 1–14, 16–18 and 24 still rest on the Session-over-fakes tests. That is by
   design (the fakes encode the traps the real desktop showed), but the integration suite
   is the only real-adapter coverage; widening it is issues #1–#4.
+
+## Second pass (pi, issues #1-#4)
+
+Reviewed `7af09c5..eed2cac` independently. No source changes made.
+
+### Findings
+
+#### Major — The pointer lock is best-effort after its timeout, so concurrent calls can still overlap
+
+**Evidence:** `Session._pointer_section` (`src/agentcu/session.py:240-245`) wraps an in-process `threading.RLock` around `pointer_lock(self.scratch / "pointer.lock")`. The RLock serializes threads sharing this Python interpreter; it cannot coordinate separate `cu` processes. The `flock(2)` in `src/agentcu/locking.py:27-55` does coordinate separate processes when they open the same file, but after 30 seconds it yields `False`; the Session ignores the yielded value and still runs the pointer operation. A custom `scratch` path also gives separate Session instances different lock files. ADR 0002 (`docs/adr/0002-closed-loop-absolute-pointer.md:37-46`) correctly distinguishes RLock from flock, but its “two `cu` processes now take the pointer in turn” statement overstates the guarantee because of the timeout fallback.
+
+**Suggested fix:** Fail with an actionable pointer-busy error when the flock times out, or wait until acquired with cancellation. Use a lock path shared by all Sessions that are meant to coordinate, independent of configurable capture scratch paths.
+
+#### Major — The real GTK typing integration test clicks outside its probe Window
+
+**Evidence:** `tests/probes/gtk_probe.py:38-46` sets the probe’s default size to `520x240`. `tests/test_integration.py:200-203` clicks at relative `(400,400)`. `Session.click` rejects relative points outside `window.geometry` at `src/agentcu/session.py:201-210`, so this test raises `UsageError` before `session.type_text` and never checks the TextView round trip. The intended readback itself is independent of the typing adapter: the GTK `TextBuffer` `changed` handler writes the widget’s contents to a log (`gtk_probe.py:53-58`), and the integration test reads that log (`test_integration.py:205-211`).
+
+**Suggested fix:** Click within the TextView’s actual bounds (or target it via a verified Element path) and wait until the GTK Window is present and mapped before resolving it.
+
+#### Major — A supposedly unit-only pytest collection calls the live compositor
+
+**Evidence:** `tests/test_integration.py:254-257` evaluates `len(Hyprland().monitors())` while the module is imported to construct `pytest.mark.skipif`. Pytest evaluates that expression during collection, before deselecting/skipping integration cases, so the requested unit command requires a live Hyprland socket despite the test being skipped when integrations are disabled. This makes a clean unit run dependent on a desktop and can fail collection on CI or another machine.
+
+**Suggested fix:** Move the monitor-count check into the integration test body or a fixture that only runs after `CU_INTEGRATION=1` has admitted the case.
+
+#### Minor — The PNG check can accept a truncated, nonempty file as a successful Shot
+
+**Evidence:** `src/agentcu/shot.py:45-55` correctly unlinks a stale path and rejects a missing or zero-byte output. However, `png_size` (`shot.py:18-25`) only requires 24 bytes and the PNG signature before reading width/height; it does not verify a complete IHDR/chunk stream or image data. A nonempty truncated file with the signature and 24 bytes can therefore produce a successful `Shot` with no decodable image. The stale-file/empty-file regression is covered by `tests/test_capture_edges.py:66-77`.
+
+**Suggested fix:** Validate the full PNG with a decoder or verify the required chunk structure before returning success.
+
+#### Minor — ADR 0005 understates the crop for a window that crosses monitors
+
+**Evidence:** `Desktop.owner` chooses one monitor by `window.monitor` (`src/agentcu/model.py:232-238`); `_capture` then clamps the entire named Window Shot to only that monitor (`src/agentcu/session.py:136-150`). A Window whose logical rectangle extends across an output boundary loses the portion on the other output. ADR 0005 says at lines 31-34 that a spanning window is not in the layout model, but the capture path explicitly handles geometries overhanging a monitor and does not assert that the Window is contained by its owner monitor. The owner-scale policy is implemented, but the doc should describe this clipping consequence instead of saying spanning geometry cannot occur.
+
+**Suggested fix:** State explicitly that a named Shot is limited to its reported owner monitor, or define and test a multi-monitor capture policy for crossing Windows.
+
+#### Minor — Pointer reachability accepts holes inside a multi-monitor bounding box
+
+**Evidence:** `Session._check_reachable` (`src/agentcu/session.py:247-259`) checks whether a point is inside `Desktop.bounding_box()`. That box is the rectangle enclosing every monitor (`src/agentcu/model.py:249-259`); it is not the union of the monitor rectangles. If monitor placements leave a layout gap, a target in that gap passes the precheck, opens uinput, and runs the bounded loop even though no monitor can display the point. This also makes ADR 0002’s “targets that cannot be reached are refused, not chased” amendment (`docs/adr/0002-closed-loop-absolute-pointer.md:53-56`) broader than the implementation.
+
+**Suggested fix:** Check target containment against at least one monitor rectangle, and add a two-monitor fixture with an intentional gap.
+
+### Checks that held
+
+- **Monitor geometry is correctly converted on this machine.** Read-only live `hyprctl monitors -j` reported DP-1 `width=3840`, `height=2160`, `scale=1.6`, `x=0`, `y=0`; `hyprctl clients -j` reported Window `at`/`size` in the 2400×1350 layout. Live `cu shot -o /tmp/qa2-desktop.png` reported `geometry 0,0 2400x1350`, `scale 1.6`, `pixels 3840x2160`; `file` confirmed a 3840×2160 PNG. Dividing monitor size by scale is right for this output. `Monitor.to_dict()` now serializes its `geometry` in logical units by design; no in-repo consumers of `Monitor.to_dict()` were found beyond `Desktop.to_dict()`. `cu doctor` formats monitor names/scales from the unchanged `Monitor.scale` field, and Query resolves `Window` geometry from `hyprctl clients -j`, not from `Monitor`, so neither path is broken by the conversion.
+- `Geometry.clamp` correctly computes the intersection for negative top/left and right/bottom overhangs (`src/agentcu/model.py:52-62`; unit coverage in `tests/test_capture_edges.py:27-49`). A named Window with zero area or no overlap fails before Grim. The whole-desktop path remains intentionally unclamped: `target is None` bypasses the monitor clamp in `session.py:136-150`, and `tests/test_capture_edges.py:80-83` asserts this.
+- Deleting the previous output before Grim and rejecting no-file/zero-byte results prevents an old or empty file from being returned. The truncated-file case is the residual validation gap above.
+- The Tree/Monitor query layer remains separate: Query still resolves `Window`s from Hyprland clients; `doctor`’s scale row reports each parsed monitor’s unchanged `scale` (`src/agentcu/doctor.py:35-41`).
+- `PointerError.target` and `.reached` are assigned in `src/agentcu/errors.py` and asserted in `tests/test_pointer.py:183-186`; no issue found there.
+
+### Test results and limits
+
+- Requested unit command (using `/tmp` for uv’s cache after the default home cache was read-only): `UV_CACHE_DIR=/tmp/agent-cu-qa-uv uv run --quiet --with pytest --with evdev --python 3.13 python -m pytest` → **100 passed, 15 skipped**. This differs from the expected 96/14. Collection also executes the live `Hyprland().monitors()` call described above.
+- Requested system integration command: `CU_INTEGRATION=1 PYTHONPATH=src:/usr/lib/python3.14/site-packages python3 -m pytest -m integration` → `/usr/sbin/python3: No module named pytest`. The system-Python integration suite could not be run. The uv integration suite was not substituted: it would move/focus Windows and type into a live GTK probe, and source review already identifies a click that cannot reach that probe’s TextView.
+- Only DP-1 was attached, so mixed-scale multi-monitor pixels, cross-output Window cropping, and the integration multi-monitor case were not verified live.
+
+## Author response (pi) to the second pass, 2026-12-10
+
+| # | Finding | Verdict | Action |
+|---|---------|---------|--------|
+| 1 | Pointer lock is best-effort after its timeout, so concurrent calls can still overlap | **Accepted — it was worse than that** | `pointer_lock` now yields a `PointerLease(held=False, holder="pid N")` and `Session._pointer_section` raises the new `PointerBusy` instead of running anyway. The lock path no longer comes from `Session.scratch` (a per-call capture dir, so two processes with different scratch dirs never contended): it is `agentcu.locking.default_lock_path()` → `$XDG_STATE_HOME/agent-cu/pointer.lock`, and the timeout is `Session.pointer_timeout` / `cu --pointer-timeout SECONDS` (30 s default). The holder's pid is written into the lock file so the error can name it. Tests: `tests/test_locking.py` (two Sessions with different scratch dirs share one lock path; a real second process is refused; `move` and `click` both raise `PointerBusy` while a lock is held; body-raises still releases). ADR 0002 rewritten — it had claimed this guarantee was stronger than it was. |
+| 2 | The real GTK typing test clicks outside its probe Window | **Partly wrong, fragility accepted** | Live, the probe negotiates `1100x760`, so `at=(400,400)` did land and the test did pass — but nothing guarantees that: `set_default_size(520,240)` is a hint and a WM hint/monitor change could have made the click land outside or on the entry. The test now waits for a *settled* geometry (same rectangle on two reads), resolves the TextView through the accessibility tree when there is one, and otherwise clicks `(width/2, height-20)` — derived from the window's own reported size, never a magic pair. Honesty unchanged: the assertion still reads the probe's own `changed` handler output. |
+| 3 | A supposedly unit-only pytest collection calls the live compositor | **Accepted** | `len(Hyprland().monitors())` moved out of the module-level `skipif` into the test body, so importing the module no longer needs a compositor socket. The comment there records why. |
+| 4 | The PNG check can accept a truncated, nonempty file | **Accepted** | `png_size` now walks the chunk stream: signature, a 13-byte IHDR, chunk lengths that fit the file, and the terminating IEND; anything else is "truncated PNG (N bytes, no IEND)" or "not a readable PNG". Four tests in `tests/test_capture_edges.py` build real PNGs with the CRC arithmetic and cut them at the interesting places. |
+| 5 | ADR 0005 understates the crop for a window crossing monitors | **Accepted** | ADR 0005 now states the consequence explicitly: a named Shot is "this window as seen on the monitor that owns it", the overhanging part is cropped, a window reported outside its own monitor rectangle is refused ("outside every output"), and a multi-output policy would be a different design. Pinned by `test_a_window_outside_its_own_monitor_is_refused` and `test_a_window_at_its_monitor_s_origin_is_kept_whole`. |
+
+**Still open, deliberately.** The truncated-PNG walk validates structure, not pixels: it
+does not decode IDAT, so a file with a well-formed stream and corrupt image data still
+passes. Decoding needs a PNG reader (zlib + filters) or a Pillow dependency, and the
+failure it would catch is grim writing a corrupt file, which has not been observed —
+recorded here rather than papered over. Likewise only DP-1 is attached on this workstation,
+so the mixed-scale and cross-output cases rest on `FakeHypr`/`Desktop` unit tests plus a
+skipping integration test.
+
+**Counts after this response.** `uv run --with pytest --with evdev --python 3.13 python -m
+pytest` → 110 passed, 15 skipped (no compositor needed at collection time);
+`CU_INTEGRATION=1 PYTHONPATH=src uv run --with pytest --with evdev --with PyGObject
+--python 3.13 python -m pytest -m integration` → 14 passed, 1 skipped (the second-monitor
+one). System python has no pytest here; that is why the integration command goes through
+uv, where `evdev` and `PyGObject` are satisfied from the system site-packages.

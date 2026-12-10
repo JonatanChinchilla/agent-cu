@@ -24,6 +24,16 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Run `cu doctor` first: it reports which capabilities work right now.",
     )
     parser.add_argument("--version", action="version", version="cu 0.1.0")
+    parser.add_argument(
+        "--pointer-timeout",
+        type=float,
+        default=30.0,
+        metavar="SECONDS",
+        help=(
+            "how long `click`/`move` wait for the machine-wide pointer lock before "
+            "reporting that another process is using the pointer (default 30)"
+        ),
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("doctor", help="report which capabilities work here")
@@ -102,7 +112,7 @@ def _parse_point(text: str) -> tuple[float, float]:
 
 
 def _session(args: argparse.Namespace) -> Session:
-    return Session.local()
+    return Session.local(pointer_timeout=getattr(args, "pointer_timeout", 30.0))
 
 
 def main(argv: list[str] | None = None) -> int:
